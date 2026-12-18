@@ -35,7 +35,6 @@ class Radbas::SQLite::Checkpointer
 
   OPTIMIZE_INTERVAL = 1.minute
 
-  @connection : DB::Connection
   @page_size : Int64
   # whether a commit wasn't checkpointed yet, or a checkpoint couldn't copy every page
   @pending = Atomic(Bool).new(false)
@@ -45,13 +44,12 @@ class Radbas::SQLite::Checkpointer
   @stopped = Atomic(Bool).new(false)
   @context : Fiber::ExecutionContext::Isolated
 
-  # Opens a connection of its own to the database of *url*. *write_lock* is the one that the writes
-  # of the database take.
-  def initialize(url : String, @write_lock : Mutex, @optimize_interval : Time::Span = OPTIMIZE_INTERVAL)
+  # Checkpoints on *connection*, a connection of its own, which it closes. *write_lock* is the one
+  # that the writes of the database take.
+  def initialize(@connection : Connection, @write_lock : Mutex, @optimize_interval : Time::Span = OPTIMIZE_INTERVAL)
     @optimized_at = Time.instant
-    @connection = DB.connect(url)
     @connection.exec "PRAGMA busy_timeout=#{RESTART_TIMEOUT.total_milliseconds.to_i}"
-    @page_size = @connection.scalar("PRAGMA page_size").as(Int64)
+    @page_size = @connection.query_one("PRAGMA page_size", as: Int64)
     @context = Fiber::ExecutionContext::Isolated.new("sqlite-checkpoint") { run }
   end
 

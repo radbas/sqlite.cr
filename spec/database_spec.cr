@@ -1,29 +1,18 @@
 require "./spec_helper"
 
 private def create_table(database) : Nil
-  database.write { |transaction| transaction.connection.exec "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)" }
+  database.write { |transaction| transaction.exec "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)" }
 end
 
 private def count(database) : Int64
-  database.read { |transaction| transaction.connection.scalar("SELECT count(*) FROM notes").as(Int64) }
+  database.read { |transaction| transaction.query_one("SELECT count(*) FROM notes", as: Int64) }
 end
 
 private def insert(transaction, text = "note") : Nil
-  transaction.connection.exec "INSERT INTO notes (text) VALUES (?)", text
+  transaction.exec "INSERT INTO notes (text) VALUES (?)", text
 end
 
 describe Radbas::SQLite::Database do
-  describe ".url" do
-    it "turns SQLite's checkpoints off unless asked for" do
-      Radbas::SQLite::Database.url("a.db", 4).should contain "wal_autocheckpoint=0"
-      Radbas::SQLite::Database.url("a.db", 4, auto_checkpoint: true).should_not contain "wal_autocheckpoint"
-    end
-
-    it "keeps every connection of the pool open" do
-      Radbas::SQLite::Database.url("a.db", 4).should contain "max_pool_size=4&max_idle_pool_size=4"
-    end
-  end
-
   it "creates the directory of the file" do
     with_database do |_, path|
       File.exists?(path).should be_true
@@ -33,9 +22,21 @@ describe Radbas::SQLite::Database do
   it "opens a file database in WAL mode with foreign keys" do
     with_database do |database|
       database.read do |transaction|
-        transaction.connection.scalar("PRAGMA journal_mode").should eq "wal"
-        transaction.connection.scalar("PRAGMA foreign_keys").should eq 1
+        transaction.scalar("PRAGMA journal_mode").should eq "wal"
+        transaction.scalar("PRAGMA foreign_keys").should eq 1
       end
+    end
+  end
+
+  it "turns SQLite's checkpoints off unless asked for" do
+    with_database do |database|
+      database.read(&.scalar("PRAGMA wal_autocheckpoint")).should eq 0
+      database.write(&.scalar("PRAGMA wal_autocheckpoint")).should eq 0
+    end
+    with_path do |path|
+      database = Radbas::SQLite::Database.new(path, checkpoints: false)
+      database.write(&.scalar("PRAGMA wal_autocheckpoint")).should eq 1000
+      database.close
     end
   end
 
@@ -79,7 +80,7 @@ describe Radbas::SQLite::Database do
           database.write { |inner| insert(inner, "kept") }
         end
         database.read do |transaction|
-          transaction.connection.query_all("SELECT text FROM notes ORDER BY id", as: String).should eq %w[outer kept]
+          transaction.query_all("SELECT text FROM notes ORDER BY id", as: String).should eq %w[outer kept]
         end
       end
     end
@@ -92,20 +93,32 @@ describe Radbas::SQLite::Database do
       end
     end
 
+    it "stays usable after a commit that failed" do
+      with_database do |database|
+        create_table(database)
+        # ends the transaction, so that COMMIT and ROLLBACK fail after the block
+        expect_raises(Radbas::SQLite::Error, /no transaction is active/) do
+          database.write { |transaction| insert(transaction, "committed early"); transaction.exec "COMMIT" }
+        end
+        database.write { |transaction| insert(transaction) }
+        count(database).should eq 2
+      end
+    end
+
     it "runs concurrent writes one after the other" do
       with_database do |database|
         create_table(database)
         database.write do |transaction|
-          transaction.connection.exec "CREATE TABLE counter (value INTEGER NOT NULL)"
-          transaction.connection.exec "INSERT INTO counter VALUES (0)"
+          transaction.exec "CREATE TABLE counter (value INTEGER NOT NULL)"
+          transaction.exec "INSERT INTO counter VALUES (0)"
         end
         done = Channel(Exception?).new
         20.times do
           spawn do
             database.write do |transaction|
-              value = transaction.connection.scalar("SELECT value FROM counter").as(Int64)
+              value = transaction.query_one("SELECT value FROM counter", as: Int64)
               Fiber.yield
-              transaction.connection.exec "UPDATE counter SET value = ?", value + 1
+              transaction.exec "UPDATE counter SET value = ?", value + 1
             end
             done.send(nil)
           rescue exception
@@ -113,7 +126,7 @@ describe Radbas::SQLite::Database do
           end
         end
         20.times { done.receive.try { |exception| raise exception } }
-        database.read { |transaction| transaction.connection.scalar("SELECT value FROM counter") }.should eq 20
+        database.read(&.scalar("SELECT value FROM counter")).should eq 20
       end
     end
     it "runs writes of several threads without SQLITE_BUSY" do
@@ -127,7 +140,7 @@ describe Radbas::SQLite::Database do
               insert(transaction, index.to_s)
               database.write { |inner| insert(inner, "nested #{index}") }
             end
-            database.read { |transaction| transaction.connection.scalar("SELECT count(*) FROM notes") }
+            database.read(&.scalar("SELECT count(*) FROM notes"))
             done.send(nil)
           rescue exception
             done.send(exception)
@@ -151,6 +164,13 @@ describe Radbas::SQLite::Database do
       end
     end
 
+    it "refuses to write" do
+      with_database do |database|
+        create_table(database)
+        expect_raises(Radbas::SQLite::Error, /readonly database/) { database.read { |transaction| insert(transaction) } }
+      end
+    end
+
     it "joins a transaction of the current fiber" do
       with_database do |database|
         create_table(database)
@@ -158,7 +178,7 @@ describe Radbas::SQLite::Database do
           insert(outer)
           database.read do |transaction|
             transaction.should be outer
-            transaction.connection.scalar("SELECT count(*) FROM notes").should eq 1
+            transaction.scalar("SELECT count(*) FROM notes").should eq 1
           end
         end
       end
@@ -188,7 +208,7 @@ describe Radbas::SQLite::Database do
       with_database do |database|
         create_table(database)
         database.write { |transaction| 100.times { insert(transaction) } }
-        database.write { |transaction| transaction.connection.exec "CREATE INDEX notes_text ON notes (text)" }
+        database.write { |transaction| transaction.exec "CREATE INDEX notes_text ON notes (text)" }
         database.optimize
       end
     end
@@ -220,7 +240,7 @@ describe Radbas::SQLite::Database do
         database.write { |transaction| 100.times { insert(transaction) } }
         sleep Radbas::SQLite::Checkpointer::INTERVAL * 3
         _, wal, copied = database.read do |transaction|
-          transaction.connection.query_one("PRAGMA wal_checkpoint(PASSIVE)", as: {Int64, Int64, Int64})
+          transaction.query_one("PRAGMA wal_checkpoint(PASSIVE)", as: {Int64, Int64, Int64})
         end
         copied.should eq wal
         File.exists?(path).should be_true

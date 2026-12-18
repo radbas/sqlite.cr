@@ -4,7 +4,7 @@
 
 SQLite for production use in Crystal: a database opened for many readers and one writer, transactions that don't fail with `SQLITE_BUSY`, nested transactions as savepoints, WAL checkpoints away from the commits, and migrations in `PRAGMA user_version`.
 
-It needs Crystal 1.22 or later and SQLite 3.45 or later. Its only dependency is [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), and it hands out the [crystal-db](https://github.com/crystal-lang/crystal-db) types that come with it (`DB::Database`, `DB::Connection`).
+It needs Crystal 1.22 or later and SQLite 3.45 or later, and has no dependencies: it binds to the SQLite library on its own instead of through [crystal-db](https://github.com/crystal-lang/crystal-db) and [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), whose pool, statement cache and error handling it doesn't share (see [Why not crystal-db](#why-not-crystal-db)).
 
 ## Installation
 
@@ -14,7 +14,7 @@ It needs Crystal 1.22 or later and SQLite 3.45 or later. Its only dependency is 
    dependencies:
      radbas-sqlite:
        github: radbas/sqlite.cr
-       version: ~> 0.1
+       version: ~> 0.2
    ```
 
 2. Run `shards install`
@@ -28,12 +28,12 @@ database = Radbas::SQLite::Database.new("./data/app.db")
 
 # a write: commits when the block returns, rolls back when it raises
 database.write do |transaction|
-  transaction.connection.exec "INSERT INTO notes (text) VALUES (?)", "hello"
+  transaction.exec "INSERT INTO notes (text) VALUES (?)", "hello"
 end
 
 # a read: one snapshot for all of its statements; returns the block's value
 count = database.read do |transaction|
-  transaction.connection.scalar("SELECT count(*) FROM notes").as(Int64)
+  transaction.query_one("SELECT count(*) FROM notes", as: Int64)
 end
 
 # on shutdown: checkpoints the WAL into the file and deletes it
@@ -42,15 +42,46 @@ database.close
 
 ## The database
 
-`Database.new(path, pool_size)` opens the file at *path*, creating it and its directory if missing, or `":memory:"` for a database in memory on a single connection. A file database is opened with:
+`Database.new(path, pool_size)` opens the file at *path*, creating it and its directory if missing, or `":memory:"` for a database in memory on a single connection. A file database has one connection for writes and a pool of *pool_size* for reads (by default twice the threads), all of them kept open: a connection that closes and opens again parses the schema anew and takes file locks that others wait for. They are opened with:
 
 - `journal_mode=wal`, so readers never wait for the writer, with `synchronous=normal`
 - `busy_timeout=5000` and `foreign_keys=on`
-- a pool that keeps all of its *pool_size* connections open (by default twice the threads): a connection that closes and opens again parses the schema anew and takes file locks that others wait for
+- `query_only=on` for the readers, so a write in a `#read` fails at once
 - `mmap_size` of 1 GiB (`mmap_size:`), so pages are read from memory shared by all connections
+- no mutex of SQLite's own (`SQLITE_OPEN_NOMUTEX`), as only one fiber at a time uses a connection
 - SQLite's memory statistics turned off for the process. They take one mutex for every allocation of every connection, which halved the throughput of concurrent readers.
 
-`Database#db` is the crystal-db database, for what this library doesn't offer. Its transactions don't take the write lock.
+## Statements
+
+A transaction runs its statements on its connection, a `Radbas::SQLite::Connection`:
+
+```crystal
+database.write do |transaction|
+  transaction.exec("UPDATE notes SET text = ? WHERE id = ?", "hi", 1) # => rows changed
+  transaction.last_insert_id                                         # => rowid of the last INSERT
+
+  transaction.query_one("SELECT text FROM notes WHERE id = ?", 1, as: String)  # raises NoRowsError if none
+  transaction.query_one?("SELECT text FROM notes WHERE id = ?", 1, as: String) # nil if none
+  transaction.query_all("SELECT id, text FROM notes", as: {Int64, String})     # Array({Int64, String})
+  transaction.scalar("SELECT count(*) FROM notes")                             # Int64 | Float64 | String | Bytes | Nil
+
+  transaction.query("SELECT id, text, tag FROM notes") do |row|
+    row.read(Int64)          # the first column
+    row.read(String, 1)      # a column by its index
+    row.read(String?, "tag") # a column by its name, nil for NULL
+  end
+
+  transaction.exec_script(File.read("schema.sql")) # every statement of a script, without arguments
+end
+```
+
+Arguments are `Nil`, `Bool`, integers, floats, `String`, `Bytes` and `Time`; another type doesn't compile. Their number must match the parameters', and `#exec` and the queries refuse SQL with more than one statement, which SQLite would ignore after the first: run those with `#exec_script`.
+
+Reads are strict about the type SQLite stores: `TEXT` read as `Int64` raises `ColumnTypeError` instead of being converted, and so does `NULL` read as a type that isn't nilable. Only floats read `INTEGER` values too, and an integer that doesn't fit the type read raises `OverflowError`. A `Row` is valid only inside its block.
+
+Each statement is prepared once per connection and cached by its SQL, up to 100 of them: pass values as arguments instead of writing them into the SQL. It runs to its end in the call that runs it and is reset in any case, also when a step fails, so a failed statement never stays active and holds a read snapshot or blocks `COMMIT`. A query may run another query inside its rows, even the same SQL.
+
+SQLite's errors are `Radbas::SQLite::Error`s with the SQL, the primary `code` and the `extended_code`, e.g. 2067 for `SQLITE_CONSTRAINT_UNIQUE`. `BusyError` (`SQLITE_BUSY`, `SQLITE_LOCKED`) and `ConstraintError` are subclasses to rescue.
 
 ## Transactions
 
@@ -60,15 +91,15 @@ The transaction of the current fiber is remembered, so code that runs in one can
 
 ```crystal
 database.write do |transaction|
-  transaction.connection.exec "INSERT INTO orders (id) VALUES (?)", 42
+  transaction.exec "INSERT INTO orders (id) VALUES (?)", 42
 
   # a read joins the transaction, and sees its writes
-  database.read { |same| same.connection.scalar("SELECT count(*) FROM orders") }
+  database.read { |same| same.scalar("SELECT count(*) FROM orders") }
 
   # a write is a savepoint, which rolls back alone when its block raises
   begin
     database.write do |savepoint|
-      savepoint.connection.exec "INSERT INTO audit (order_id) VALUES (?)", 42
+      savepoint.exec "INSERT INTO audit (order_id) VALUES (?)", 42
       raise "rolls back the audit entry only"
     end
   rescue
@@ -79,6 +110,8 @@ database.current # => nil, outside of a transaction
 ```
 
 A `#write` inside a `#read` raises `ArgumentError`: start the write first.
+
+A connection that a failed `ROLLBACK` left inside its transaction is closed and replaced instead of handed out again.
 
 ## Checkpoints
 
@@ -99,16 +132,26 @@ MIGRATIONS = Radbas::SQLite::Migrator.new([
 ])
 
 # in a write, so that a failing script leaves the database as it was
-database.write { |transaction| MIGRATIONS.run(transaction.connection) }
+database.write { |transaction| MIGRATIONS.run(transaction) }
 ```
 
 `#run` and `#check` raise a `NewerVersionError` for a database that a newer program migrated, and `#check` raises an `OutdatedVersionError` for one that lacks migrations. Both are `VersionError`s with the `current` and `latest` version.
 
-`Radbas::SQLite.exec_script(connection, script)` runs every statement of a script; `DB::Connection#exec` runs only the first one.
-
 ## Times
 
-`Radbas::SQLite.format_time(time)` writes a time as RFC 3339 in UTC with milliseconds, `2026-12-01T09:30:00.123Z`, the form of `TIME_FORMAT`. All times have the same length, so string order is time order, and a `TEXT` column of times can be compared and indexed as it is. SQLite writes the same form with `strftime('%Y-%m-%dT%H:%M:%fZ')`. `parse_time` reads it, and `truncate_time` drops what it can't hold.
+`Time` arguments are stored, and `Row#read(Time)` reads, the form of `TIME_FORMAT`. `Radbas::SQLite.format_time(time)` writes a time as RFC 3339 in UTC with milliseconds, `2026-12-01T09:30:00.123Z`, the form of `TIME_FORMAT`. All times have the same length, so string order is time order, and a `TEXT` column of times can be compared and indexed as it is. SQLite writes the same form with `strftime('%Y-%m-%dT%H:%M:%fZ')`. `parse_time` reads it, and `truncate_time` drops what it can't hold.
+
+## Why not crystal-db
+
+This library ran on crystal-db and crystal-sqlite3 before, and its benchmark failed now and then with `cannot start a transaction within a transaction`. The cause is [crystal-sqlite3#115](https://github.com/crystal-lang/crystal-sqlite3/issues/115): a statement whose step fails isn't reset, so it stays active, holds its read snapshot and makes the next `COMMIT` fail, and the connection goes back to the pool inside its transaction. Other open issues come from the same design:
+
+- crystal-db's pool takes a mutex and updates a set for every checkout and release, so 32 readers of one row on 8 threads got 2.9 times the reads of one, against 4.5 times here
+- every distinct SQL string stays prepared until its connection closes ([crystal-db#114](https://github.com/crystal-lang/crystal-db/issues/114))
+- a query inside the rows of a query on the same connection crashes ([crystal-sqlite3#70](https://github.com/crystal-lang/crystal-sqlite3/issues/70))
+- errors lose SQLite's extended code ([crystal-sqlite3#66](https://github.com/crystal-lang/crystal-sqlite3/issues/66)), and failing to open becomes a `DB::ConnectionRefused` without SQLite's message
+- a result set is a cursor whose rows need `move_next` first, read column after column
+
+Here, every statement runs inside a `#read` or `#write`, a query yields one `Row` per step, statements are always reset, the cache is bounded, and the pool is a channel of connections. Results of crystal-db with the same pragmas and pool are in [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Development
 
@@ -122,10 +165,11 @@ bin/ameba
 crystal docs
 ```
 
-`bench/bench.cr` measures what the transactions cost and what each tuning above buys, on a database it seeds under `data/`; [bench/RESULTS.md](bench/RESULTS.md) holds a run:
+`bench/bench.cr` measures what the transactions cost and what each tuning above buys, on a database it seeds under `data/`. `bench/baseline.cr` runs the same reads through crystal-db and crystal-sqlite3, a development dependency, on that database. [bench/RESULTS.md](bench/RESULTS.md) holds a run:
 
 ```sh
 crystal run --release bench/bench.cr -- [rows] [database path]
+crystal run --release bench/baseline.cr -- [rows] [database path]
 ```
 
 ## Contributing

@@ -10,7 +10,7 @@
 #   {{ read_file("#{__DIR__}/migrations/002_tags.sql") }},
 # ])
 #
-# database.write { |transaction| MIGRATIONS.run(transaction.connection) }
+# database.write { |transaction| MIGRATIONS.run(transaction) }
 # ```
 #
 # Run it in a write transaction, so that a migration that fails leaves the database as it was.
@@ -26,25 +26,25 @@ class Radbas::SQLite::Migrator
   end
 
   # The version of the database of *connection*.
-  def version(connection : DB::Connection) : Int64
-    connection.scalar("PRAGMA user_version").as(Int64)
+  def version(connection : Connection | Transaction) : Int64
+    connection.query_one("PRAGMA user_version", as: Int64)
   end
 
   # Runs the scripts that the database of *connection* lacks, then sets its version. Raises a
   # `NewerVersionError` if a newer program migrated it.
-  def run(connection : DB::Connection) : Nil
+  def run(connection : Connection | Transaction) : Nil
     current = version(connection)
     raise newer(current) if current > latest
     return if current == latest
     @scripts.each_with_index do |script, index|
-      SQLite.exec_script(connection, script) if index >= current
+      connection.exec_script(script) if index >= current
     end
     connection.exec "PRAGMA user_version = #{latest}"
   end
 
   # Raises an `OutdatedVersionError` if the database of *connection* lacks migrations, and a
   # `NewerVersionError` if a newer program migrated it.
-  def check(connection : DB::Connection) : Nil
+  def check(connection : Connection | Transaction) : Nil
     current = version(connection)
     raise newer(current) if current > latest
     return if current == latest

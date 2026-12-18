@@ -21,7 +21,7 @@ describe Radbas::SQLite do
     it "agrees with SQLite's strftime" do
       with_database do |database|
         database.read do |transaction|
-          stored = transaction.connection.scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01 09:30:00.123')").as(String)
+          stored = transaction.query_one("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01 09:30:00.123')", as: String)
           stored.should eq Radbas::SQLite.format_time(Time.utc(2026, 12, 1, 9, 30, 0, nanosecond: 123_000_000))
         end
       end

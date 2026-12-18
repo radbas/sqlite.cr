@@ -6,7 +6,7 @@ private MIGRATIONS = [
 ]
 
 private def run(database, migrator) : Nil
-  database.write { |transaction| migrator.run(transaction.connection) }
+  database.write { |transaction| migrator.run(transaction) }
 end
 
 describe Radbas::SQLite::Migrator do
@@ -15,9 +15,9 @@ describe Radbas::SQLite::Migrator do
       migrator = Radbas::SQLite::Migrator.new(MIGRATIONS)
       run(database, migrator)
       database.read do |transaction|
-        migrator.version(transaction.connection).should eq 2
-        transaction.connection.scalar("SELECT count(*) FROM notes").should eq 1
-        transaction.connection.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'notes_tag'").should eq 1
+        migrator.version(transaction).should eq 2
+        transaction.scalar("SELECT count(*) FROM notes").should eq 1
+        transaction.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'notes_tag'").should eq 1
       end
     end
   end
@@ -29,8 +29,8 @@ describe Radbas::SQLite::Migrator do
       run(database, migrator)
       run(database, migrator)
       database.read do |transaction|
-        transaction.connection.scalar("SELECT count(*) FROM notes").should eq 1
-        migrator.version(transaction.connection).should eq 2
+        transaction.scalar("SELECT count(*) FROM notes").should eq 1
+        migrator.version(transaction).should eq 2
       end
     end
   end
@@ -38,10 +38,10 @@ describe Radbas::SQLite::Migrator do
   it "leaves the database as it was when a script fails" do
     with_database do |database|
       migrator = Radbas::SQLite::Migrator.new(MIGRATIONS + ["CREATE TABLE broken (;"])
-      expect_raises(SQLite3::Exception) { run(database, migrator) }
+      expect_raises(Radbas::SQLite::Error) { run(database, migrator) }
       database.read do |transaction|
-        migrator.version(transaction.connection).should eq 0
-        transaction.connection.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'notes'").should eq 0
+        migrator.version(transaction).should eq 0
+        transaction.scalar("SELECT count(*) FROM sqlite_master WHERE name = 'notes'").should eq 0
       end
     end
   end
@@ -54,7 +54,7 @@ describe Radbas::SQLite::Migrator do
       error.current.should eq 2
       error.latest.should eq 1
       database.read do |transaction|
-        expect_raises(Radbas::SQLite::NewerVersionError) { older.check(transaction.connection) }
+        expect_raises(Radbas::SQLite::NewerVersionError) { older.check(transaction) }
       end
     end
   end
@@ -64,12 +64,12 @@ describe Radbas::SQLite::Migrator do
       with_database do |database|
         migrator = Radbas::SQLite::Migrator.new(MIGRATIONS)
         database.read do |transaction|
-          error = expect_raises(Radbas::SQLite::OutdatedVersionError) { migrator.check(transaction.connection) }
+          error = expect_raises(Radbas::SQLite::OutdatedVersionError) { migrator.check(transaction) }
           error.current.should eq 0
           error.latest.should eq 2
         end
         run(database, migrator)
-        database.read { |transaction| migrator.check(transaction.connection) }
+        database.read { |transaction| migrator.check(transaction) }
       end
     end
   end
