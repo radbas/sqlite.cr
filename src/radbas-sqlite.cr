@@ -7,7 +7,7 @@ require "log"
 # Needs SQLite 3.45 or later, which it binds to on its own: it doesn't use crystal-db or
 # crystal-sqlite3.
 module Radbas::SQLite
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
 
   Log = ::Log.for("radbas.sqlite")
 end

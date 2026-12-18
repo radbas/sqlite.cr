@@ -1,5 +1,5 @@
 name: radbas-sqlite
-version: 0.2.0
+version: 0.3.0
 description: "SQLite for production: transactions, migrations and WAL checkpoints."
 repository: https://github.com/radbas/sqlite.cr
 
