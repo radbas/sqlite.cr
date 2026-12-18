@@ -9,9 +9,21 @@ class Radbas::SQLite::Transaction
   # whether it may write: `Database#write` starts writable ones, `Database#read` read-only ones
   getter? writable : Bool
 
-  delegate exec, exec_script, query, query_one, query_one?, query_all, scalar, last_insert_id, to: @connection
+  delegate exec,
+    exec_script,
+    query,
+    query_one,
+    query_one?,
+    query_all,
+    scalar,
+    last_insert_id,
+    to: @connection
 
   # :nodoc:
-  def initialize(@connection : Connection, @writable : Bool, @depth : Int32 = 0)
+  def initialize(
+    @connection : Connection,
+    @writable : Bool,
+    @depth : Int32 = 0,
+  )
   end
 end

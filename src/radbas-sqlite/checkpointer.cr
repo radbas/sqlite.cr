@@ -46,7 +46,11 @@ class Radbas::SQLite::Checkpointer
 
   # Checkpoints on *connection*, a connection of its own, which it closes. *write_lock* is the one
   # that the writes of the database take.
-  def initialize(@connection : Connection, @write_lock : Mutex, @optimize_interval : Time::Span = OPTIMIZE_INTERVAL)
+  def initialize(
+    @connection : Connection,
+    @write_lock : Mutex,
+    @optimize_interval : Time::Span = OPTIMIZE_INTERVAL,
+  )
     @optimized_at = Time.instant
     @connection.exec "PRAGMA busy_timeout=#{RESTART_TIMEOUT.total_milliseconds.to_i}"
     @page_size = @connection.query_one("PRAGMA page_size", as: Int64)
