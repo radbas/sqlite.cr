@@ -6,10 +6,16 @@ module Radbas::SQLite
   # :nodoc:
   MEMSTATUS_OFF = LibSQLite.config(LibSQLite::CONFIG_MEMSTATUS, 0) == LibSQLite::OK
 
+  # The oldest SQLite this shard runs on, 3.46, in the form of `sqlite3_libversion_number`: older
+  # ones lack `PRAGMA optimize` of all tables and its time limit, see `Database#optimize`.
+  MIN_SQLITE_VERSION = 3_046_000
+
   # A value that a statement binds, for a list of arguments built at runtime, see `Connection`.
   alias Argument = (Bool | Int32 | Int64 | Float64 | String | Bytes | Time)?
 
   # A connection to a SQLite database, used by one fiber at a time.
+  #
+  # Once it is closed, its statements raise an `Error` with the code `SQLITE_MISUSE`.
   #
   # Each statement runs to its end within the call that runs it, and the statement is reset in
   # any case, also when a step fails. A statement left active would keep the connection's read
@@ -39,9 +45,12 @@ module Radbas::SQLite
     @cache = {} of String => Statement
 
     # Opens the database at *path*, creating the file if missing; `:memory:` opens a database in
-    # memory of its own.
+    # memory of its own. Raises if the SQLite library is older than 3.46.
     def initialize(path : String, @cache_size : Int32 = DEFAULT_CACHE_SIZE)
       MEMSTATUS_OFF
+      if LibSQLite.libversion_number < MIN_SQLITE_VERSION
+        raise "SQLite #{String.new(LibSQLite.libversion)} is too old: radbas-sqlite needs 3.46 or later"
+      end
       flags = LibSQLite::OPEN_READWRITE | LibSQLite::OPEN_CREATE | LibSQLite::OPEN_NOMUTEX | LibSQLite::OPEN_EXRESCODE
       code = LibSQLite.open_v2(path, out @handle, flags, nil)
       return if code == LibSQLite::OK
@@ -55,15 +64,15 @@ module Radbas::SQLite
     # one that did.
     def exec(sql : String, *values, args : Indexable? = nil) : Int64
       statement(sql, values, args) { |statement| while statement.step; end }
-      LibSQLite.changes64(@handle)
+      LibSQLite.changes64(handle)
     end
 
     # Runs every statement of *script*, without arguments, e.g. a migration read from a file.
     # Raises at the first statement that fails; the statements before it stay, unless a
     # transaction around it rolls back.
     def exec_script(script : String) : Nil
-      code = LibSQLite.exec(@handle, script, nil, nil, nil)
-      raise Error.from(@handle, code) unless code == LibSQLite::OK
+      code = LibSQLite.exec(handle, script, nil, nil, nil)
+      raise Error.from(handle, code) unless code == LibSQLite::OK
     end
 
     # Runs the query *sql* and yields each of its rows.
@@ -133,24 +142,41 @@ module Radbas::SQLite
 
     # The rowid of the row that the last `INSERT` of this connection inserted.
     def last_insert_id : Int64
-      LibSQLite.last_insert_rowid(@handle)
+      LibSQLite.last_insert_rowid(handle)
     end
 
-    # Whether no transaction is open, as after each transaction that ended as it should.
+    # Whether no transaction is open, as after each transaction that ended as it should, and
+    # after `#close`.
     def idle? : Bool
-      LibSQLite.get_autocommit(@handle) != 0
+      closed? || LibSQLite.get_autocommit(@handle) != 0
     end
 
-    # Finalizes the statements and closes the connection. The last connection to a database in
-    # WAL mode checkpoints the WAL into the file and deletes it.
+    # Finalizes the statements and closes the connection; a second call does nothing. The last
+    # connection to a database in WAL mode checkpoints the WAL into the file and deletes it.
     def close : Nil
+      return if closed?
       @cache.each_value(&.close)
       @cache.clear
       LibSQLite.close_v2(@handle)
+      @handle = Pointer(Void).null.as(LibSQLite::DB)
+    end
+
+    def closed? : Bool
+      @handle.null?
     end
 
     def to_unsafe : LibSQLite::DB
+      handle
+    end
+
+    # the handle, which SQLite freed once the connection is closed
+    private def handle : LibSQLite::DB
+      check_open
       @handle
+    end
+
+    private def check_open : Nil
+      raise Error.new("the connection is closed", LibSQLite::MISUSE) if closed?
     end
 
     # Yields the statement of *sql* with *values*, or the list *args*, bound, and resets it
@@ -160,6 +186,7 @@ module Radbas::SQLite
       unless args.nil? || values.empty?
         raise ArgumentError.new("arguments given one by one and as args, pass one or the other: #{sql}")
       end
+      check_open
       statement = @cache[sql]?
       temporary = statement.try(&.in_use?) || false
       if temporary

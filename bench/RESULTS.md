@@ -21,6 +21,10 @@ Each fiber of a concurrent run now yields after each call, as a server's fibers 
 - **Pages of 50.** Most of the time goes to SQLite's JSON functions. Alternating runs of both gave 55,000 to 62,000 pages/s here and 59,000 to 63,000 there. Neither the `SQLITE_PREPARE_PERSISTENT` flag nor its absence changed that. A gap of this size is within the noise of this laptop, but it was in favor of crystal-db each time.
 - **Failures.** In 20 runs of `BENCH_ONLY=concurrency BENCH_SECONDS=1` on 10,000 rows, this library had none. crystal-db had `cannot start a transaction within a transaction` twice in 10 runs. A one-idle-connection pool, which an earlier baseline also ran, ended with `bad parameter or other API misuse` and a segfault in `libsqlite3`. See [crystal-sqlite3#115](https://github.com/crystal-lang/crystal-sqlite3/issues/115): a statement whose step fails is never reset.
 
+## Bindings kept after a run (0.4.0)
+
+Up to 0.3.0, a statement's bindings were cleared after each run. `sqlite3_clear_bindings` expires a statement whose plan depends on a parameter, e.g. `LIMIT ?`, so SQLite prepared it again at its next step. The queries of this benchmark write their `LIMIT` into the SQL and didn't show it, but radbas binds it. Its page of records with one id in `json_each(?)` and `LIMIT ?` took 34 µs instead of 4.7 on the same connection (SQLite 3.55.0, 100,000 rows). Through radbas's API, a record read with one reference expanded took 0.090 ms instead of 0.044, and a create 0.25 ms instead of 0.20. An integer parameter prepares it again only for another value. A text or float parameter that the planner compares with STAT4 samples, e.g. `status = ?` or a cursor's `due < ?`, prepares it again on every run, whatever the value: SQLite compares only integers with the value it planned for. A page of radbas's records filtered on `status = ?` took 117 µs instead of 84 that way, in crystal-sqlite3 as well.
+
 ## What each tuning bought
 
 | tuning | without | with | the claim, measured in the application |

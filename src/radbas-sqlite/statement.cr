@@ -3,7 +3,14 @@
 # A prepared statement of a `Connection`, which runs it with `#bind`, `#step` and `#reset`.
 #
 # Strings and bytes are bound without a copy (`SQLITE_STATIC`): the caller's arguments outlive
-# the statement's run, as `Connection` resets it and clears its bindings before it returns.
+# the statement's run, as `Connection` resets it before it returns. SQLite keeps the pointers
+# afterwards but never reads them, as every run binds each parameter anew before its first step
+# (`#bind` checks their number).
+#
+# The bindings aren't cleared after a run: `sqlite3_clear_bindings` expires a statement whose plan
+# depends on a parameter, e.g. `LIMIT ?` or `json_each(?)`, and SQLite prepares it again at its next
+# step. A page of radbas's records with one id in `json_each(?)` and a `LIMIT ?` took 34 µs instead
+# of 4.7.
 class Radbas::SQLite::Statement
   # tells SQLite to copy a bound value, for one that may be gone before the statement runs
   TRANSIENT = Pointer(Void).new(UInt64::MAX)
@@ -20,10 +27,18 @@ class Radbas::SQLite::Statement
     code = LibSQLite.prepare_v3(db, sql, sql.bytesize, flags, out @handle, out tail)
     raise Error.from(db, code, sql) unless code == LibSQLite::OK
     raise ArgumentError.new("no statement in #{sql.inspect}") if @handle.null?
-    rest = sql.to_slice[tail - sql.to_unsafe..]
-    return if rest.all?(&.unsafe_chr.ascii_whitespace?)
+    return if blank?(db, sql.to_slice[tail - sql.to_unsafe..])
     LibSQLite.finalize(@handle)
     raise ArgumentError.new("more than one statement, run them with #exec_script: #{sql.inspect}")
+  end
+
+  # Whether *rest* holds no statement, only whitespace or comments, e.g. `-- note` after the `;`:
+  # SQLite prepares no statement of it.
+  private def blank?(db : LibSQLite::DB, rest : Bytes) : Bool
+    return true if rest.all?(&.unsafe_chr.ascii_whitespace?)
+    code = LibSQLite.prepare_v3(db, rest, rest.size, 0_u32, out handle, nil)
+    LibSQLite.finalize(handle)
+    code == LibSQLite::OK && handle.null?
   end
 
   # Binds *args* to the parameters, in their order. Raises `ArgumentError` if their number differs.
@@ -44,12 +59,11 @@ class Radbas::SQLite::Statement
     raise Error.from(LibSQLite.db_handle(@handle), code, @sql)
   end
 
-  # Readies the statement for its next run and lets go of its arguments. The error of a failed
-  # step is raised by `#step` already, which `sqlite3_reset` returns again.
+  # Readies the statement for its next run. The error of a failed step is raised by `#step`
+  # already, which `sqlite3_reset` returns again.
   def reset : Nil
     @column = 0
     LibSQLite.reset(@handle)
-    LibSQLite.clear_bindings(@handle)
   end
 
   def close : Nil

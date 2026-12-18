@@ -17,8 +17,8 @@
 # laptop whose NVMe takes 20 ms for a sync, nearly all of it syncs and copying, once or twice a
 # second under constant writes.
 #
-# At most every *optimize_interval*, if anything was committed, it also brings the statistics of
-# the query planner up to date under the write lock (`Database::OPTIMIZE`), so that a table filled
+# At most every *optimize_interval*, if anything was committed, it also has the database bring the
+# statistics of the query planner up to date, as `Database#optimize` does, so that a table filled
 # after the start is planned with them.
 class Radbas::SQLite::Checkpointer
   # the most checkpoints per second is its inverse, each with two syncs of the file. The thread
@@ -45,11 +45,13 @@ class Radbas::SQLite::Checkpointer
   @context : Fiber::ExecutionContext::Isolated
 
   # Checkpoints on *connection*, a connection of its own, which it closes. *write_lock* is the one
-  # that the writes of the database take.
+  # that the writes of the database take. The block brings the statistics up to date, and takes
+  # the write lock itself.
   def initialize(
     @connection : Connection,
     @write_lock : Mutex,
     @optimize_interval : Time::Span = OPTIMIZE_INTERVAL,
+    &@optimize : -> Nil
   )
     @optimized_at = Time.instant
     @connection.exec "PRAGMA busy_timeout=#{RESTART_TIMEOUT.total_milliseconds.to_i}"
@@ -80,7 +82,7 @@ class Radbas::SQLite::Checkpointer
 
   private def optimize : Nil
     @optimized_at = Time.instant
-    @write_lock.synchronize { @connection.exec Database::OPTIMIZE }
+    @optimize.call
   rescue exception
     # the next commit tries again
     Log.warn(exception: exception) { "updating the statistics failed" }

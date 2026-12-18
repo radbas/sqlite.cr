@@ -4,7 +4,7 @@ require "log"
 # transactions that don't fail with `SQLITE_BUSY`, nests them as savepoints and checkpoints the
 # WAL away from the commits. `Migrator` keeps a schema up to date in `PRAGMA user_version`.
 #
-# Needs SQLite 3.45 or later, which it binds to on its own: it doesn't use crystal-db or
+# Needs SQLite 3.46 or later, which it binds to on its own: it doesn't use crystal-db or
 # crystal-sqlite3.
 module Radbas::SQLite
   VERSION = "0.3.0"

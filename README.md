@@ -4,7 +4,7 @@
 
 SQLite for production use in Crystal: a database opened for many readers and one writer, transactions that don't fail with `SQLITE_BUSY`, nested transactions as savepoints, WAL checkpoints away from the commits, and migrations in `PRAGMA user_version`.
 
-It needs Crystal 1.22 or later and SQLite 3.45 or later, and has no dependencies: it binds to the SQLite library on its own instead of through [crystal-db](https://github.com/crystal-lang/crystal-db) and [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), whose pool, statement cache and error handling it doesn't share (see [Why not crystal-db](#why-not-crystal-db)).
+It needs Crystal 1.22 or later and SQLite 3.46 or later, whose `PRAGMA optimize` checks all tables and limits its time, and has no dependencies: it binds to the SQLite library on its own instead of through [crystal-db](https://github.com/crystal-lang/crystal-db) and [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), whose pool, statement cache and error handling it doesn't share (see [Why not crystal-db](#why-not-crystal-db)).
 
 ## What it decides for you
 
@@ -39,7 +39,7 @@ require "radbas-sqlite"
 
 database = Radbas::SQLite::Database.new("./data/app.db")
 
-# a write: commits when the block returns, rolls back when it raises
+# a write: commits when the block ends, also by `return` or `break`; rolls back when it raises
 database.write do |transaction|
   transaction.exec "INSERT INTO notes (text) VALUES (?)", "hello"
 end
@@ -49,7 +49,7 @@ count = database.read do |transaction|
   transaction.query_one("SELECT count(*) FROM notes", as: Int64)
 end
 
-# on shutdown: checkpoints the WAL into the file and deletes it
+# on shutdown: checkpoints the WAL into the file and deletes it; reads and writes raise afterwards
 database.close
 ```
 
@@ -120,7 +120,7 @@ transaction.query_all("SELECT id FROM orders #{where} ORDER BY id LIMIT ?", args
 
 Reads are strict about the type SQLite stores: `TEXT` read as `Int64` raises `ColumnTypeError` instead of being converted, and so does `NULL` read as a type that isn't nilable. Only floats read `INTEGER` values too, and an integer that doesn't fit the type read raises `OverflowError`. A `Row` is valid only inside its block.
 
-Each statement is prepared once per connection and cached by its SQL, up to 100 of them: pass values as arguments instead of writing them into the SQL. It runs to its end in the call that runs it and is reset in any case, also when a step fails, so a failed statement never stays active and holds a read snapshot or blocks `COMMIT`. A query may run another query inside its rows, even the same SQL.
+Each statement is prepared once per connection and cached by its SQL, up to 100 of them: pass values as arguments instead of writing them into the SQL. Its bindings are never cleared, which would make SQLite prepare a statement whose plan depends on a parameter again for each run, e.g. one with `LIMIT ?`. It runs to its end in the call that runs it and is reset in any case, also when a step fails, so a failed statement never stays active and holds a read snapshot or blocks `COMMIT`. A query may run another query inside its rows, even the same SQL.
 
 SQLite's errors are `Radbas::SQLite::Error`s with the SQL, the primary `code` and the `extended_code`, e.g. 2067 for `SQLITE_CONSTRAINT_UNIQUE`. `BusyError` (`SQLITE_BUSY`, `SQLITE_LOCKED`) and `ConstraintError` are subclasses to rescue.
 
@@ -150,15 +150,15 @@ end
 database.current # => nil, outside of a transaction
 ```
 
-A `#write` inside a `#read` raises `ArgumentError`: start the write first.
+A transaction commits when its block ends, also by `next`, `break` or `return`, and rolls back when it raises. A `#write` inside a `#read` raises `ArgumentError`: start the write first.
 
-A connection that a failed `ROLLBACK` left inside its transaction is closed and replaced instead of handed out again.
+A connection that a failed `ROLLBACK` left inside its transaction is closed and replaced instead of handed out again. If the replacement fails to open, the old connection stays, and its next use tries again, so the pool never shrinks.
 
 ## Checkpoints
 
 SQLite checkpoints the WAL into the file inside the commit that takes the WAL past 1,000 pages, which syncs the file twice. Under busy readers, the WAL rarely starts over, and then every commit checkpoints: one writer next to 8 readers got 40 writes/s.
 
-So a file database turns SQLite's checkpoints off and checkpoints on a thread of its own, every 100 ms after a commit, without waiting for anybody. Once the WAL holds 64 MiB, it restarts the WAL under the write lock. It also runs `PRAGMA optimize` at most every minute (`optimize_interval:`) after writes, so the query planner has statistics for tables filled after the start. `Database#optimize` runs it now, e.g. after a migration.
+So a file database turns SQLite's checkpoints off and checkpoints on a thread of its own, every 100 ms after a commit, without waiting for anybody. Once the WAL holds 64 MiB, it restarts the WAL under the write lock. It also runs `PRAGMA optimize` at most every minute (`optimize_interval:`) after writes, so the query planner has statistics for tables filled after the start. `Database#optimize` runs it now, e.g. after a migration, but not inside a transaction. Both run it on the write connection, and only if it finds a table to analyze, with the time limit that SQLite sets for it. SQLite loads the statistics with the schema, and an analysis doesn't change the schema version once the tables of statistics exist, so an open connection would go on planning with the statistics it had: after an analysis, each reader is opened anew before it is next handed out. An analysis by another process reaches only the connections that open after it.
 
 Pass `checkpoints: false` to leave the checkpoints to SQLite.
 

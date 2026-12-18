@@ -12,6 +12,56 @@ private def insert(transaction, text = "note") : Nil
   transaction.exec "INSERT INTO notes (text) VALUES (?)", text
 end
 
+# Inserts a note and returns from inside the write.
+private def insert_and_return(database) : Symbol
+  database.write do |transaction|
+    insert(transaction)
+    return :returned
+  end
+  :finished
+end
+
+# Counts the notes, returning from inside the read.
+private def count_and_return(database) : Int64
+  database.read do |transaction|
+    return transaction.query_one("SELECT count(*) FROM notes", as: Int64)
+  end
+end
+
+# Inserts a note in a savepoint and returns from inside it.
+private def insert_nested_and_return(database) : Symbol
+  database.write do |transaction|
+    insert(transaction)
+    return :returned
+  end
+  :finished
+end
+
+# A table with statistics of a single row, under which SQLite scans it for `a = ? AND b = ?`.
+private def create_pairs(database) : Nil
+  database.write(&.exec_script(<<-SQL))
+    CREATE TABLE pairs (id INTEGER PRIMARY KEY, a TEXT, b TEXT);
+    CREATE INDEX pairs_a ON pairs (a);
+    CREATE INDEX pairs_b ON pairs (b);
+    INSERT INTO pairs (a, b) VALUES ('x', 'y');
+    ANALYZE;
+    SQL
+end
+
+# 2,000 rows more, all with the same `a` and each with a `b` of its own: analyzed, `b` finds a row
+# through its index.
+private def insert_pairs(database) : Nil
+  database.write(&.exec(<<-SQL))
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+    INSERT INTO pairs (a, b) SELECT 'x', 'b' || i FROM n
+    SQL
+end
+
+# How a read connection plans the query of a pair.
+private def plan(database) : String
+  database.read(&.query_all("EXPLAIN QUERY PLAN SELECT id FROM pairs WHERE a = 'x' AND b = 'y'", &.read(String, 3))).join(" ")
+end
+
 describe Radbas::SQLite::Database do
   it "creates the directory of the file" do
     with_database do |_, path|
@@ -42,6 +92,11 @@ describe Radbas::SQLite::Database do
 
   it "refuses a pool without connections" do
     expect_raises(ArgumentError) { Radbas::SQLite::Database.new(":memory:", 0) }
+  end
+
+  # SQLite would open a temporary database of its own for each connection.
+  it "refuses an empty path" do
+    expect_raises(ArgumentError, "empty path") { Radbas::SQLite::Database.new("") }
   end
 
   describe "#write" do
@@ -90,6 +145,32 @@ describe Radbas::SQLite::Database do
         database.read do
           expect_raises(ArgumentError, "write inside a read") { database.write { } }
         end
+      end
+    end
+
+    # A `return` or `break` skips what follows the block: the transaction was neither committed nor
+    # rolled back, and the write connection was replaced, which dropped the write.
+    it "commits when the block ends with return or break" do
+      with_database do |database|
+        create_table(database)
+        writer = database.@writer
+        insert_and_return(database).should eq :returned
+        database.write { |transaction| insert(transaction); break }
+        count(database).should eq 2
+        database.@writer.should be writer
+      end
+    end
+
+    it "releases a savepoint whose block ends with return" do
+      with_database do |database|
+        create_table(database)
+        database.write do |outer|
+          insert_nested_and_return(database).should eq :returned
+          database.current.should be outer
+          outer.connection.scalar("SELECT count(*) FROM notes").should eq 1
+          expect_raises(Exception, "inner") { database.write { raise "inner" } }
+        end
+        count(database).should eq 1
       end
     end
 
@@ -211,6 +292,24 @@ describe Radbas::SQLite::Database do
       end
     end
 
+    it "keeps the connection when the block ends with return" do
+      with_path do |path|
+        database = Radbas::SQLite::Database.new(path, 1)
+        create_table(database)
+        reader = database.read(&.connection)
+        count_and_return(database).should eq 0
+        database.read(&.connection).should be reader
+        database.close
+      end
+      # a single connection, which a read left inside its transaction refused the next write
+      database = Radbas::SQLite::Database.new(":memory:")
+      create_table(database)
+      count_and_return(database).should eq 0
+      database.write { |transaction| insert(transaction) }
+      count(database).should eq 1
+      database.close
+    end
+
     it "doesn't see a write that isn't committed" do
       with_database do |database|
         create_table(database)
@@ -239,6 +338,76 @@ describe Radbas::SQLite::Database do
         database.optimize
       end
     end
+
+    # An analysis changes the schema version only when it creates SQLite's tables of statistics, here
+    # already there: an open connection kept planning with the statistics it loaded first.
+    it "has the read connections plan with the new statistics" do
+      with_path do |path|
+        database = Radbas::SQLite::Database.new(path, 1, checkpoints: false)
+        create_pairs(database)
+        reader = database.read(&.connection)
+        plan(database).should contain "SCAN pairs"
+
+        insert_pairs(database)
+        database.optimize
+        plan(database).should contain "USING INDEX pairs_b"
+        database.read(&.connection).should_not be reader
+        database.close
+      end
+    end
+
+    it "keeps the read connections while the statistics are current" do
+      with_path do |path|
+        database = Radbas::SQLite::Database.new(path, 1, checkpoints: false)
+        create_pairs(database)
+        reader = database.read(&.connection)
+        database.optimize
+        database.read(&.connection).should be reader
+        database.close
+      end
+    end
+
+    it "raises inside a write" do
+      with_database do |database|
+        database.write do
+          expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+        end
+      end
+    end
+
+    # Its own transaction would have ended the read as the current one, and in memory, where a read
+    # holds the write lock, it would have locked it twice.
+    it "raises inside a read, which stays the current transaction" do
+      with_database do |database|
+        database.read do |transaction|
+          expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+          database.current.should be transaction
+        end
+      end
+      database = Radbas::SQLite::Database.new(":memory:")
+      database.read do
+        expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+      end
+      database.close
+    end
+  end
+
+  describe "statistics of the checkpoints" do
+    it "has the read connections plan with the statistics that the checkpointer gathered" do
+      with_path do |path|
+        database = Radbas::SQLite::Database.new(path, 1, optimize_interval: 0.seconds)
+        create_pairs(database)
+        plan(database).should contain "SCAN pairs"
+
+        insert_pairs(database)
+        deadline = Time.instant + 5.seconds
+        until plan(database).includes?("USING INDEX pairs_b") || Time.instant > deadline
+          sleep 10.milliseconds
+        end
+        plan(database).should contain "USING INDEX pairs_b"
+        database.close
+      end
+    end
   end
 
   describe "#close" do
@@ -257,6 +426,30 @@ describe Radbas::SQLite::Database do
       reopened.close
     ensure
       FileUtils.rm_rf(dir) if dir
+    end
+
+    # A second close closed the connection of the checkpoints again, and a write after the close
+    # passed SQLite a connection that it had freed.
+    it "does nothing a second time, and has reads and writes raise afterwards" do
+      [true, false].each do |memory|
+        with_path do |path|
+          database = Radbas::SQLite::Database.new(memory ? ":memory:" : path)
+          database.close
+          database.close
+          {-> { database.read { } }, -> { database.write { } }}.each do |call|
+            error = expect_raises(Radbas::SQLite::Error, /closed/) { call.call }
+            error.code.should eq 21 # SQLITE_MISUSE
+          end
+        end
+      end
+    end
+
+    it "raises inside a transaction, whose connection it would wait for" do
+      with_database do |database|
+        database.read do
+          expect_raises(ArgumentError, "close inside a transaction") { database.close }
+        end
+      end
     end
   end
 

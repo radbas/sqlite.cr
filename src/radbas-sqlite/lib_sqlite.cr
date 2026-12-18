@@ -9,9 +9,10 @@ module Radbas::SQLite
     type DB = Void*
     type Stmt = Void*
 
-    OK   =   0
-    ROW  = 100
-    DONE = 101
+    OK     =   0
+    MISUSE =  21
+    ROW    = 100
+    DONE   = 101
 
     OPEN_READWRITE = 0x00000002
     OPEN_CREATE    = 0x00000004
@@ -33,6 +34,7 @@ module Radbas::SQLite
 
     fun config = sqlite3_config(op : Int32, ...) : Int32
     fun libversion = sqlite3_libversion : UInt8*
+    fun libversion_number = sqlite3_libversion_number : Int32
 
     fun open_v2 = sqlite3_open_v2(filename : UInt8*, db : DB*, flags : Int32, vfs : UInt8*) : Int32
     fun close_v2 = sqlite3_close_v2(db : DB) : Int32
@@ -48,7 +50,6 @@ module Radbas::SQLite
     fun prepare_v3 = sqlite3_prepare_v3(db : DB, sql : UInt8*, bytes : Int32, flags : UInt32, stmt : Stmt*, tail : UInt8**) : Int32
     fun step = sqlite3_step(stmt : Stmt) : Int32
     fun reset = sqlite3_reset(stmt : Stmt) : Int32
-    fun clear_bindings = sqlite3_clear_bindings(stmt : Stmt) : Int32
     fun finalize = sqlite3_finalize(stmt : Stmt) : Int32
     fun stmt_busy = sqlite3_stmt_busy(stmt : Stmt) : Int32
     fun db_handle = sqlite3_db_handle(stmt : Stmt) : DB

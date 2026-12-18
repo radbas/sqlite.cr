@@ -22,6 +22,27 @@ describe Radbas::SQLite::Connection do
     error.code.should eq 14 # SQLITE_CANTOPEN
   end
 
+  describe "#close" do
+    # SQLite frees the connection: a call with it afterwards would read freed memory.
+    it "does nothing a second time, and has the calls raise afterwards" do
+      connection = Radbas::SQLite::Connection.new(":memory:")
+      connection.scalar("SELECT 1")
+      connection.close
+      connection.close
+      connection.closed?.should be_true
+      connection.idle?.should be_true
+      {
+        -> { connection.exec("SELECT 1") },
+        -> { connection.scalar("SELECT 1") },
+        -> { connection.exec_script("SELECT 1") },
+        -> { connection.last_insert_id },
+      }.each do |call|
+        error = expect_raises(Radbas::SQLite::Error, "the connection is closed") { call.call }
+        error.code.should eq 21 # SQLITE_MISUSE
+      end
+    end
+  end
+
   describe "#exec" do
     it "returns the number of changed rows, and the rowid of an insert" do
       with_connection do |connection|
@@ -48,6 +69,10 @@ describe Radbas::SQLite::Connection do
           connection.exec "INSERT INTO notes (text) VALUES ('a'); DELETE FROM notes"
         end
         connection.exec("INSERT INTO notes (text) VALUES ('a');  \n").should eq 1
+        connection.exec("INSERT INTO notes (text) VALUES ('b'); -- a note\n/* and another */").should eq 1
+        expect_raises(ArgumentError, /more than one statement/) do
+          connection.exec "INSERT INTO notes (text) VALUES ('a'); -- a note\nDELETE FROM notes"
+        end
       end
     end
 
@@ -277,6 +302,19 @@ describe Radbas::SQLite::Connection do
       connection = Radbas::SQLite::Connection.new(":memory:", cache_size: 10)
       100.times { |index| connection.scalar("SELECT #{index}").should eq index }
       statements(connection).should eq({10, 0})
+      connection.close
+    end
+
+    # `sqlite3_clear_bindings` expires a statement whose plan depends on a parameter, here the
+    # `LIMIT`, and the next run prepared it again. Another value of that parameter still does.
+    it "doesn't prepare a statement again for a run with the same values" do
+      connection = Radbas::SQLite::Connection.new(":memory:")
+      connection.exec_script("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT);")
+      page = -> { connection.query_all("SELECT id FROM notes ORDER BY id LIMIT ?", 50, as: Int64) }
+      page.call
+      before = reprepares(connection)
+      4.times { page.call }
+      reprepares(connection).should eq before
       connection.close
     end
   end
