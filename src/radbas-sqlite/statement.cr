@@ -11,6 +11,8 @@ class Radbas::SQLite::Statement
   getter sql : String
   # whether a run of the statement is under way, e.g. a query whose rows are still iterated
   property? in_use = false
+  # the column that `Row#read` without an index reads next, 0 at each row
+  property column = 0
 
   # Prepares *sql*, a single statement. *persistent* tells SQLite that it is kept for many runs.
   def initialize(db : LibSQLite::DB, @sql : String, persistent : Bool)
@@ -25,7 +27,7 @@ class Radbas::SQLite::Statement
   end
 
   # Binds *args* to the parameters, in their order. Raises `ArgumentError` if their number differs.
-  def bind(args : Tuple) : Nil
+  def bind(args : Indexable) : Nil
     count = LibSQLite.bind_parameter_count(@handle)
     unless args.size == count
       raise ArgumentError.new("#{count} parameters, got #{args.size} arguments: #{@sql}")
@@ -35,6 +37,7 @@ class Radbas::SQLite::Statement
 
   # Steps to the next row: `true` for a row, `false` when done. Raises the error of a failed step.
   def step : Bool
+    @column = 0
     code = LibSQLite.step(@handle)
     return true if code == LibSQLite::ROW
     return false if code == LibSQLite::DONE
@@ -44,6 +47,7 @@ class Radbas::SQLite::Statement
   # Readies the statement for its next run and lets go of its arguments. The error of a failed
   # step is raised by `#step` already, which `sqlite3_reset` returns again.
   def reset : Nil
+    @column = 0
     LibSQLite.reset(@handle)
     LibSQLite.clear_bindings(@handle)
   end

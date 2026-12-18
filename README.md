@@ -79,7 +79,8 @@ database.write do |transaction|
   transaction.scalar("SELECT count(*) FROM notes")                             # Int64 | Float64 | String | Bytes | Nil
 
   transaction.query("SELECT id, text, tag FROM notes") do |row|
-    row.read(Int64)          # the first column
+    row.read(Int64)          # the next column, here the first
+    row.read(String)         # the next column, here the second
     row.read(String, 1)      # a column by its index
     row.read(String?, "tag") # a column by its name, nil for NULL
   end
@@ -89,6 +90,22 @@ end
 ```
 
 Arguments are `Nil`, `Bool`, integers, floats, `String`, `Bytes` and `Time`; another type doesn't compile. Their number must match the parameters', and `#exec` and the queries refuse SQL with more than one statement, which SQLite would ignore after the first: run those with `#exec_script`.
+
+A query built at runtime, e.g. with optional filters, passes its arguments as a list in `args:`, often an `Array(Radbas::SQLite::Argument)`, instead of one by one:
+
+```crystal
+conditions = [] of String
+args = [] of Radbas::SQLite::Argument
+if status
+  conditions << "status = ?"
+  args << status
+end
+args << limit
+where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
+transaction.query_all("SELECT id FROM orders #{where} ORDER BY id LIMIT ?", args: args, as: Int64)
+```
+
+`Row#read` without an index reads the next column, so a mapper lists its reads in the order of the `SELECT`. Each row starts at the first column; a read by index or by name leaves the next column as it is, and a tuple reads as many next columns as it has types.
 
 Reads are strict about the type SQLite stores: `TEXT` read as `Int64` raises `ColumnTypeError` instead of being converted, and so does `NULL` read as a type that isn't nilable. Only floats read `INTEGER` values too, and an integer that doesn't fit the type read raises `OverflowError`. A `Row` is valid only inside its block.
 
@@ -162,7 +179,7 @@ This library ran on crystal-db and crystal-sqlite3 before, and its benchmark fai
 - every distinct SQL string stays prepared until its connection closes ([crystal-db#114](https://github.com/crystal-lang/crystal-db/issues/114))
 - a query inside the rows of a query on the same connection crashes ([crystal-sqlite3#70](https://github.com/crystal-lang/crystal-sqlite3/issues/70))
 - errors lose SQLite's extended code ([crystal-sqlite3#66](https://github.com/crystal-lang/crystal-sqlite3/issues/66)), and failing to open becomes a `DB::ConnectionRefused` without SQLite's message
-- a result set is a cursor whose rows need `move_next` first, read column after column
+- a result set is a cursor whose rows need `move_next` first
 
 Here, every statement runs inside a `#read` or `#write`, a query yields one `Row` per step, statements are always reset, the cache is bounded, and the pool is a channel of connections. Results of crystal-db with the same pragmas and pool are in [bench/RESULTS.md](bench/RESULTS.md).
 

@@ -34,6 +34,57 @@ describe Radbas::SQLite::Row do
     end.should eq({"a", {1, "a"}, 2, "text"})
   end
 
+  it "reads the next column without an index" do
+    row("SELECT 1, 'a', 2.5, NULL") do |row|
+      {row.read(Int64), row.read(String), row.read(Float64), row.read(String?)}
+    end.should eq({1, "a", 2.5, nil})
+  end
+
+  it "starts each row at the first column" do
+    connection = Radbas::SQLite::Connection.new(":memory:")
+    rows = [] of {Int64, String}
+    connection.query("SELECT 1, 'a' UNION ALL SELECT 2, 'b'") { |row| rows << {row.read(Int64), row.read(String)} }
+    rows.should eq [{1, "a"}, {2, "b"}]
+    connection.query_all("SELECT 1, 'a' UNION ALL SELECT 2, 'b'", as: {Int64, String}).should eq rows
+  ensure
+    connection.try &.close
+  end
+
+  it "shares the next column with copies of the row" do
+    row("SELECT 1, 2, 3") do |row|
+      first = (->(copy : Radbas::SQLite::Row) { copy.read(Int64) }).call(row)
+      {first, row.read(Int64), row.read(Int64)}
+    end.should eq({1, 2, 3})
+  end
+
+  it "keeps the next column on reads by index or name" do
+    row("SELECT 1 AS a, 2 AS b, 3 AS c") do |row|
+      {row.read(Int64, 2), row.read(Int64, "c"), row.read(Int64), row.read(Int64)}
+    end.should eq({3, 3, 1, 2})
+  end
+
+  it "reads a tuple from the next column" do
+    row("SELECT 1, 'a', 'b'") { |row| {row.read(Int64), row.read({String, String})} }.should eq({1, {"a", "b"}})
+  end
+
+  it "reads values in their stored type, next or by index" do
+    row("SELECT 1, 'a', NULL") { |row| {row.value(1), row.value, row.value, row.value} }.should eq({"a", 1, "a", nil})
+  end
+
+  it "stays at a column whose read raises" do
+    row("SELECT 'a', 2") do |row|
+      expect_raises(Radbas::SQLite::ColumnTypeError) { row.read(Int64) }
+      {row.read(String), row.read(Int64)}
+    end.should eq({"a", 2})
+  end
+
+  it "finds columns by name in a wide row" do
+    columns = (0...40).map { |index| "#{index} AS c#{index}" }.join(", ")
+    row("SELECT #{columns}") { |row| {row.column_index("c39"), row.read(Int64, "c0"), row.read(Int64, "c39")} }
+      .should eq({39, 0, 39})
+    expect_raises(KeyError, /no column "c4"/) { row("SELECT 1 AS c40", &.read(Int64, "c4")) }
+  end
+
   it "reads integers as floats, but not text as integers" do
     row("SELECT 2", &.read(Float64)).should eq 2.0
     error = expect_raises(Radbas::SQLite::ColumnTypeError) { row("SELECT '42' AS answer", &.read(Int64)) }

@@ -152,6 +152,29 @@ describe Radbas::SQLite::Database do
     end
   end
 
+  describe Radbas::SQLite::Transaction do
+    it "runs the statements of its connection, with arguments one by one or as a list" do
+      with_database do |database|
+        create_table(database)
+        database.write do |transaction|
+          transaction.exec("INSERT INTO notes (text) VALUES (?), (?)", args: ["a", "b"]).should eq 2
+          transaction.exec("INSERT INTO notes (text) VALUES (?)", "c").should eq 1
+          transaction.last_insert_id.should eq 3
+        end
+        database.read do |transaction|
+          args = [1] of Radbas::SQLite::Argument
+          transaction.query_all("SELECT text FROM notes WHERE id > ?", args: args, as: String).should eq ["b", "c"]
+          transaction.query_one("SELECT text FROM notes WHERE id = ?", args: [1], as: String).should eq "a"
+          transaction.query_one?("SELECT text FROM notes WHERE id = ?", 4, as: String).should be_nil
+          transaction.scalar("SELECT count(*) FROM notes WHERE id < ?", args: [3]).should eq 2
+          texts = [] of String
+          transaction.query("SELECT text FROM notes WHERE id = ?", args: [2]) { |row| texts << row.read(String) }
+          texts.should eq ["b"]
+        end
+      end
+    end
+  end
+
   describe "#read" do
     it "returns the value of the block in a read-only transaction" do
       with_database do |database|

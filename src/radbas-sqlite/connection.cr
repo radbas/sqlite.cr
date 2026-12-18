@@ -6,6 +6,9 @@ module Radbas::SQLite
   # :nodoc:
   MEMSTATUS_OFF = LibSQLite.config(LibSQLite::CONFIG_MEMSTATUS, 0) == LibSQLite::OK
 
+  # A value that a statement binds, for a list of arguments built at runtime, see `Connection`.
+  alias Argument = (Bool | Int32 | Int64 | Float64 | String | Bytes | Time)?
+
   # A connection to a SQLite database, used by one fiber at a time.
   #
   # Each statement runs to its end within the call that runs it, and the statement is reset in
@@ -17,7 +20,19 @@ module Radbas::SQLite
   # into the SQL, or each value takes a place in the cache.
   #
   # Arguments are `Nil`, `Bool`, integers, floats, `String`, `Bytes` and `Time`, which is stored as
-  # text of `SQLite::TIME_FORMAT`.
+  # text of `SQLite::TIME_FORMAT`. They are passed one by one, or, when a query is built at runtime,
+  # as a list in *args*, e.g. an `Array(SQLite::Argument)`:
+  #
+  # ```
+  # conditions = [] of String
+  # args = [] of Radbas::SQLite::Argument
+  # if status
+  #   conditions << "status = ?"
+  #   args << status
+  # end
+  # where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
+  # connection.query_all("SELECT id FROM orders #{where}", args: args, as: Int64)
+  # ```
   class Connection
     DEFAULT_CACHE_SIZE = 100
 
@@ -38,8 +53,8 @@ module Radbas::SQLite
     # Runs *sql*, a single statement, and returns the number of rows that it inserted, updated or
     # deleted. For another statement, e.g. `CREATE TABLE`, SQLite returns the number of the last
     # one that did.
-    def exec(sql : String, *args) : Int64
-      statement(sql, args) { |statement| while statement.step; end }
+    def exec(sql : String, *values, args : Indexable? = nil) : Int64
+      statement(sql, values, args) { |statement| while statement.step; end }
       LibSQLite.changes64(@handle)
     end
 
@@ -52,8 +67,8 @@ module Radbas::SQLite
     end
 
     # Runs the query *sql* and yields each of its rows.
-    def query(sql : String, *args, & : Row ->) : Nil
-      statement(sql, args) do |statement|
+    def query(sql : String, *values, args : Indexable? = nil, & : Row ->) : Nil
+      statement(sql, values, args) do |statement|
         while statement.step
           yield Row.new(statement)
         end
@@ -62,23 +77,23 @@ module Radbas::SQLite
 
     # The first row of the query *sql* read as *type*, see `Row#read`. Raises `NoRowsError` if it
     # returns none.
-    def query_one(sql : String, *args, as type)
-      statement(sql, args) do |statement|
+    def query_one(sql : String, *values, args : Indexable? = nil, as type)
+      statement(sql, values, args) do |statement|
         raise NoRowsError.new("no rows: #{sql}") unless statement.step
         Row.new(statement).read(type)
       end
     end
 
     # The first row of the query *sql* read as *type*, `nil` if it returns none.
-    def query_one?(sql : String, *args, as type)
-      statement(sql, args) do |statement|
+    def query_one?(sql : String, *values, args : Indexable? = nil, as type)
+      statement(sql, values, args) do |statement|
         Row.new(statement).read(type) if statement.step
       end
     end
 
     # Every row of the query *sql* read as *type*.
-    def query_all(sql : String, *args, as type)
-      statement(sql, args) do |statement|
+    def query_all(sql : String, *values, args : Indexable? = nil, as type)
+      statement(sql, values, args) do |statement|
         rows = [] of typeof(Row.new(statement).read(type))
         while statement.step
           rows << Row.new(statement).read(type)
@@ -88,8 +103,8 @@ module Radbas::SQLite
     end
 
     # The first column of the first row of the query *sql*. Raises `NoRowsError` if it returns none.
-    def scalar(sql : String, *args) : Value
-      statement(sql, args) do |statement|
+    def scalar(sql : String, *values, args : Indexable? = nil) : Value
+      statement(sql, values, args) do |statement|
         raise NoRowsError.new("no rows: #{sql}") unless statement.step
         Row.new(statement).value
       end
@@ -117,9 +132,13 @@ module Radbas::SQLite
       @handle
     end
 
-    # Yields the statement of *sql* with *args* bound, and resets it afterwards. A query that runs
-    # inside the rows of the same SQL gets a statement of its own, finalized afterwards.
-    private def statement(sql : String, args : Tuple, &)
+    # Yields the statement of *sql* with *values*, or the list *args*, bound, and resets it
+    # afterwards. A query that runs inside the rows of the same SQL gets a statement of its own,
+    # finalized afterwards.
+    private def statement(sql : String, values : Tuple, args : Indexable?, &)
+      unless args.nil? || values.empty?
+        raise ArgumentError.new("arguments given one by one and as args, pass one or the other: #{sql}")
+      end
       statement = @cache[sql]?
       temporary = statement.try(&.in_use?) || false
       if temporary
@@ -131,7 +150,7 @@ module Radbas::SQLite
       end
       statement.in_use = true
       begin
-        statement.bind(args)
+        args ? statement.bind(args) : statement.bind(values)
         yield statement
       ensure
         statement.reset

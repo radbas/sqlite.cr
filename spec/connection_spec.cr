@@ -188,6 +188,50 @@ describe Radbas::SQLite::Connection do
     end
   end
 
+  describe "args" do
+    it "binds a list built at runtime" do
+      with_connection do |connection|
+        inserted = [] of Radbas::SQLite::Argument
+        inserted.push("a", "b")
+        connection.exec("INSERT INTO notes (text) VALUES (?), (?)", args: inserted).should eq 2
+        connection.query_all("SELECT text FROM notes WHERE id > ? ORDER BY id", args: [0], as: String).should eq ["a", "b"]
+        connection.query_one("SELECT id FROM notes WHERE text = ?", args: ["b"], as: Int64).should eq 2
+        connection.query_one?("SELECT id FROM notes WHERE text = ?", args: ["c"], as: Int64).should be_nil
+        connection.scalar("SELECT count(*) FROM notes", args: [] of Radbas::SQLite::Argument).should eq 2
+        texts = [] of String
+        connection.query("SELECT text FROM notes WHERE id IN (?, ?)", args: {1, 2}) { |row| texts << row.read(String) }
+        texts.should eq ["a", "b"]
+      end
+    end
+
+    it "binds each type of argument" do
+      with_connection do |connection|
+        time = Time.utc(2026, 12, 1, 9, 30)
+        args = [nil, true, 1, 2_i64, 1.5, "a", Bytes[1], time] of Radbas::SQLite::Argument
+        values = connection.query_one("SELECT ?, ?, ?, ?, ?, ?, ?, ?", args: args,
+          as: {String?, Bool, Int32, Int64, Float64, String, Bytes, Time})
+        values.should eq({nil, true, 1, 2_i64, 1.5, "a", Bytes[1], time})
+      end
+    end
+
+    it "raises for a number of arguments other than the parameters" do
+      with_connection do |connection|
+        expect_raises(ArgumentError, "1 parameters, got 2 arguments") do
+          connection.exec "INSERT INTO notes (text) VALUES (?)", args: ["a", "b"]
+        end
+      end
+    end
+
+    it "refuses arguments given both ways" do
+      with_connection do |connection|
+        expect_raises(ArgumentError, /pass one or the other/) do
+          connection.exec "INSERT INTO notes (text) VALUES (?)", "a", args: ["b"]
+        end
+        connection.scalar("SELECT count(*) FROM notes").should eq 0
+      end
+    end
+  end
+
   describe "the statement cache" do
     it "keeps at most its size of statements" do
       connection = Radbas::SQLite::Connection.new(":memory:", cache_size: 10)
