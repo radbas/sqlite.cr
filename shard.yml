@@ -1,0 +1,21 @@
+name: radbas-sqlite
+version: 0.1.0
+description: "SQLite for production: transactions, migrations and WAL checkpoints."
+repository: https://github.com/radbas/sqlite.cr
+
+authors:
+  - Johannes Rabausch <mail@jrabausch.de>
+
+dependencies:
+  sqlite3:
+    github: crystal-lang/crystal-sqlite3
+    version: ~> 0.24
+
+development_dependencies:
+  ameba:
+    github: crystal-ameba/ameba
+    version: ~> 1.7.0
+
+crystal: ">= 1.22.0, < 2.0.0"
+
+license: MIT
