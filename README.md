@@ -122,6 +122,12 @@ bin/ameba
 crystal docs
 ```
 
+`bench/bench.cr` measures what the transactions cost and what each tuning above buys, on a database it seeds under `data/`; [bench/RESULTS.md](bench/RESULTS.md) holds a run:
+
+```sh
+crystal run --release bench/bench.cr -- [rows] [database path]
+```
+
 ## Contributing
 
 1. Fork it (<https://github.com/radbas/sqlite.cr/fork>)

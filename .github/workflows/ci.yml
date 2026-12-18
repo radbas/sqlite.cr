@@ -25,4 +25,5 @@ jobs:
         if: matrix.crystal == 'latest'
       - run: bin/ameba
       - run: crystal spec
+      - run: crystal build --no-codegen bench/bench.cr
       - run: crystal docs
