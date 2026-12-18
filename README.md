@@ -6,6 +6,19 @@ SQLite for production use in Crystal: a database opened for many readers and one
 
 It needs Crystal 1.22 or later and SQLite 3.45 or later, and has no dependencies: it binds to the SQLite library on its own instead of through [crystal-db](https://github.com/crystal-lang/crystal-db) and [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), whose pool, statement cache and error handling it doesn't share (see [Why not crystal-db](#why-not-crystal-db)).
 
+## What it decides for you
+
+It makes choices for you instead of offering options, and keeps only the ones that measured well (see [bench/RESULTS.md](bench/RESULTS.md)):
+
+- WAL with `synchronous=normal`, `foreign_keys=on` and a 5 s `busy_timeout` on every connection to a file
+- writes one at a time, each in `BEGIN IMMEDIATE`; no deferred write transactions
+- statements only inside a `#read` or `#write`: the database hands out no connection outside of them
+- strict column types: no conversion between `TEXT`, `INTEGER` and the like
+- times as RFC 3339 text in UTC with milliseconds
+- SQLite's memory statistics turned off for the whole process
+
+Only the pool size, the memory map, the checkpoints and the optimize interval can be changed. If you need another journal mode, many processes writing the same file, or writes that run in parallel, use crystal-db and crystal-sqlite3, or a database server.
+
 ## Installation
 
 1. Add the dependency to your `shard.yml`:
