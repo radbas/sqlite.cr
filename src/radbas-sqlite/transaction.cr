@@ -39,6 +39,21 @@ class Radbas::SQLite::Transaction
     @connection.query_all(sql, *values, args: args, as: type)
   end
 
+  # See `Connection#query_one`.
+  def query_one(sql : String, *values, args : Indexable? = nil, & : Row -> T) : T forall T
+    @connection.query_one(sql, *values, args: args) { |row| yield row }
+  end
+
+  # See `Connection#query_one?`.
+  def query_one?(sql : String, *values, args : Indexable? = nil, & : Row -> T) : T? forall T
+    @connection.query_one?(sql, *values, args: args) { |row| yield row }
+  end
+
+  # See `Connection#query_all`.
+  def query_all(sql : String, *values, args : Indexable? = nil, & : Row -> T) : Array(T) forall T
+    @connection.query_all(sql, *values, args: args) { |row| yield row }
+  end
+
   # See `Connection#scalar`.
   def scalar(sql : String, *values, args : Indexable? = nil) : Value
     @connection.scalar(sql, *values, args: args)

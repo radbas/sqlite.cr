@@ -75,31 +75,52 @@ module Radbas::SQLite
       end
     end
 
+    # The first row of the query *sql* mapped by the block. Raises `NoRowsError` if it returns none.
+    #
+    # ```
+    # connection.query_one("SELECT id, name FROM users WHERE id = ?", id) do |row|
+    #   User.new(row.read(Int64), row.read(String))
+    # end
+    # ```
+    def query_one(sql : String, *values, args : Indexable? = nil, & : Row -> T) : T forall T
+      statement(sql, values, args) do |statement|
+        raise NoRowsError.new("no rows: #{sql}") unless statement.step
+        yield Row.new(statement)
+      end
+    end
+
+    # The first row of the query *sql* mapped by the block, `nil` if it returns none.
+    def query_one?(sql : String, *values, args : Indexable? = nil, & : Row -> T) : T? forall T
+      statement(sql, values, args) do |statement|
+        yield Row.new(statement) if statement.step
+      end
+    end
+
+    # Every row of the query *sql* mapped by the block.
+    def query_all(sql : String, *values, args : Indexable? = nil, & : Row -> T) : Array(T) forall T
+      statement(sql, values, args) do |statement|
+        rows = [] of T
+        while statement.step
+          rows << yield Row.new(statement)
+        end
+        rows
+      end
+    end
+
     # The first row of the query *sql* read as *type*, see `Row#read`. Raises `NoRowsError` if it
     # returns none.
     def query_one(sql : String, *values, args : Indexable? = nil, as type)
-      statement(sql, values, args) do |statement|
-        raise NoRowsError.new("no rows: #{sql}") unless statement.step
-        Row.new(statement).read(type)
-      end
+      query_one(sql, *values, args: args, &.read(type))
     end
 
     # The first row of the query *sql* read as *type*, `nil` if it returns none.
     def query_one?(sql : String, *values, args : Indexable? = nil, as type)
-      statement(sql, values, args) do |statement|
-        Row.new(statement).read(type) if statement.step
-      end
+      query_one?(sql, *values, args: args, &.read(type))
     end
 
     # Every row of the query *sql* read as *type*.
     def query_all(sql : String, *values, args : Indexable? = nil, as type)
-      statement(sql, values, args) do |statement|
-        rows = [] of typeof(Row.new(statement).read(type))
-        while statement.step
-          rows << Row.new(statement).read(type)
-        end
-        rows
-      end
+      query_all(sql, *values, args: args, &.read(type))
     end
 
     # The first column of the first row of the query *sql*. Raises `NoRowsError` if it returns none.

@@ -1,5 +1,11 @@
 require "./spec_helper"
 
+private record Note, id : Int64, text : String
+
+private def note(row : Radbas::SQLite::Row) : Note
+  Note.new(row.read(Int64), row.read(String))
+end
+
 private def with_connection(&)
   connection = Radbas::SQLite::Connection.new(":memory:")
   connection.exec "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE)"
@@ -172,6 +178,40 @@ describe Radbas::SQLite::Connection do
       with_connection do |connection|
         expect_raises(Radbas::SQLite::NoRowsError) { connection.query_one("SELECT text FROM notes", as: String) }
         connection.query_one?("SELECT text FROM notes", as: String).should be_nil
+      end
+    end
+  end
+
+  describe "mapping rows with a block" do
+    it "maps the first row, or every row" do
+      with_connection do |connection|
+        connection.exec "INSERT INTO notes (text) VALUES ('a'), ('b')"
+        sql = "SELECT id, text FROM notes ORDER BY id"
+        connection.query_one(sql) { |row| Note.new(row.read(Int64), row.read(String)) }.should eq Note.new(1, "a")
+        connection.query_one?("#{sql} DESC", &->note(Radbas::SQLite::Row)).should eq Note.new(2, "b")
+        connection.query_all(sql, &->note(Radbas::SQLite::Row)).should eq [Note.new(1, "a"), Note.new(2, "b")]
+        connection.query_all("SELECT id, text FROM notes WHERE id > ?", args: [1], &->note(Radbas::SQLite::Row))
+          .should eq [Note.new(2, "b")]
+        statements(connection)[1].should eq 0
+      end
+    end
+
+    it "raises for no rows, or returns nil or none" do
+      with_connection do |connection|
+        sql = "SELECT id, text FROM notes"
+        expect_raises(Radbas::SQLite::NoRowsError) { connection.query_one(sql, &->note(Radbas::SQLite::Row)) }
+        connection.query_one?(sql, &->note(Radbas::SQLite::Row)).should be_nil
+        connection.query_all(sql, &->note(Radbas::SQLite::Row)).should be_empty
+      end
+    end
+
+    it "resets the statement when the block raises" do
+      with_connection do |connection|
+        connection.exec "INSERT INTO notes (text) VALUES ('a')"
+        expect_raises(Exception, "mapping failed") do
+          connection.query_all("SELECT id, text FROM notes") { |_row| raise "mapping failed" }
+        end
+        statements(connection)[1].should eq 0
       end
     end
   end

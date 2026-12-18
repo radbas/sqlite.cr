@@ -69,6 +69,12 @@ database.close
 A transaction runs its statements on its connection, a `Radbas::SQLite::Connection`:
 
 ```crystal
+record Note, id : Int64, text : String
+
+def note(row : Radbas::SQLite::Row) : Note
+  Note.new(row.read(Int64), row.read(String))
+end
+
 database.write do |transaction|
   transaction.exec("UPDATE notes SET text = ? WHERE id = ?", "hi", 1) # => rows changed
   transaction.last_insert_id                                         # => rowid of the last INSERT
@@ -77,6 +83,11 @@ database.write do |transaction|
   transaction.query_one?("SELECT text FROM notes WHERE id = ?", 1, as: String) # nil if none
   transaction.query_all("SELECT id, text FROM notes", as: {Int64, String})     # Array({Int64, String})
   transaction.scalar("SELECT count(*) FROM notes")                             # Int64 | Float64 | String | Bytes | Nil
+
+  # the same with a block that maps each row, e.g. to a record
+  transaction.query_one("SELECT id, text FROM notes WHERE id = ?", 1) { |row| Note.new(row.read(Int64), row.read(String)) }
+  transaction.query_one?("SELECT id, text FROM notes WHERE id = ?", 1, &->note(Radbas::SQLite::Row))
+  transaction.query_all("SELECT id, text FROM notes", &->note(Radbas::SQLite::Row)) # Array(Note)
 
   transaction.query("SELECT id, text, tag FROM notes") do |row|
     row.read(Int64)          # the next column, here the first

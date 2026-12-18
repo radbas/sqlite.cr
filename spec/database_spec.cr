@@ -170,6 +170,10 @@ describe Radbas::SQLite::Database do
           texts = [] of String
           transaction.query("SELECT text FROM notes WHERE id = ?", args: [2]) { |row| texts << row.read(String) }
           texts.should eq ["b"]
+          transaction.query_one("SELECT id, text FROM notes WHERE id = ?", 2) { |row| {row.read(Int64), row.read(String)} }
+            .should eq({2, "b"})
+          transaction.query_one?("SELECT text FROM notes WHERE id = ?", args: [4], &.read(String)).should be_nil
+          transaction.query_all("SELECT text FROM notes ORDER BY id", &.read(String)).should eq ["a", "b", "c"]
         end
       end
     end
