@@ -27,7 +27,7 @@ Only the pool size, the memory map, the syncs, the checkpoints and the optimize 
    dependencies:
      radbas-sqlite:
        github: radbas/sqlite.cr
-       version: ~> 0.4
+       version: ~> 0.5
    ```
 
 2. Run `shards install`
