@@ -10,14 +10,14 @@ It needs Crystal 1.22 or later and SQLite 3.46 or later, whose `PRAGMA optimize`
 
 It makes choices for you instead of offering options, and keeps only the ones that measured well (see [bench/RESULTS.md](bench/RESULTS.md)):
 
-- WAL with `synchronous=normal`, `foreign_keys=on` and a 5 s `busy_timeout` on every connection to a file
+- WAL with `synchronous=normal` (or `full`, see [Durability](#durability)), `foreign_keys=on` and a 5 s `busy_timeout` on every connection to a file
 - writes one at a time, each in `BEGIN IMMEDIATE`; no deferred write transactions
-- statements only inside a `#read` or `#write`: the database hands out no connection outside of them
+- statements only inside a `#read` or `#write`, in the fiber that runs it: the database hands out no connection outside of them, and a transaction or row used outside of its block raises
 - strict column types: no conversion between `TEXT`, `INTEGER` and the like
 - times as RFC 3339 text in UTC with milliseconds
 - SQLite's memory statistics turned off for the whole process
 
-Only the pool size, the memory map, the checkpoints and the optimize interval can be changed. If you need another journal mode, many processes writing the same file, or writes that run in parallel, use crystal-db and crystal-sqlite3, or a database server.
+Only the pool size, the memory map, the syncs, the checkpoints and the optimize interval can be changed. If you need another journal mode, many processes writing the same file, or writes that run in parallel, use crystal-db and crystal-sqlite3, or a database server.
 
 ## Installation
 
@@ -49,24 +49,37 @@ count = database.read do |transaction|
   transaction.query_one("SELECT count(*) FROM notes", as: Int64)
 end
 
-# on shutdown: checkpoints the WAL into the file and deletes it; reads and writes raise afterwards
+# on shutdown: checkpoints the WAL into the file and deletes it; reads and writes raise afterwards.
+# Required: the connections stay open until then.
 database.close
 ```
 
 ## The database
 
-`Database.new(path, pool_size)` opens the file at *path*, creating it and its directory if missing, or `":memory:"` for a database in memory on a single connection. A file database has one connection for writes and a pool of *pool_size* for reads (by default twice the threads), all of them kept open: a connection that closes and opens again parses the schema anew and takes file locks that others wait for. They are opened with:
+`Database.new(path)` opens the file at *path*, creating it and its directory if missing, or `":memory:"` for a database in memory on a single connection. Its options are named:
 
-- `journal_mode=wal`, so readers never wait for the writer, with `synchronous=normal`
+```crystal
+Radbas::SQLite::Database.new("./data/app.db",
+  pool_size: 16,              # read connections, by default twice the threads
+  mmap_size: 1_i64 << 30,     # bytes of the file read through memory, 0 for none
+  synchronous: :normal,       # or :full, see "Durability"
+  checkpoints: true,          # false leaves the checkpoints to SQLite, see "Checkpoints"
+  optimize_interval: 1.minute # how often the statistics are brought up to date after writes
+)
+```
+
+A file database has one connection for writes and a pool of *pool_size* for reads, all of them kept open: a connection that closes and opens again parses the schema anew and takes file locks that others wait for. They are opened with:
+
+- `journal_mode=wal`, so readers never wait for the writer, with `synchronous=normal` unless `synchronous: :full`
 - `busy_timeout=5000` and `foreign_keys=on`
 - `query_only=on` for the readers, so a write in a `#read` fails at once
 - `mmap_size` of 1 GiB (`mmap_size:`), so pages are read from memory shared by all connections
-- no mutex of SQLite's own (`SQLITE_OPEN_NOMUTEX`), as only one fiber at a time uses a connection
+- no mutex of SQLite's own (`SQLITE_OPEN_NOMUTEX`), as only one fiber at a time uses a connection: the one in whose transaction it is
 - SQLite's memory statistics turned off for the process. They take one mutex for every allocation of every connection, which halved the throughput of concurrent readers.
 
 ## Statements
 
-A transaction runs its statements on its connection, a `Radbas::SQLite::Connection`:
+A transaction runs its statements on the connection that it holds, and only inside its block and in the fiber that started it: afterwards the connection serves another fiber, maybe on another thread. Used outside of either, it raises `MisuseError` instead.
 
 ```crystal
 record Note, id : Int64, text : String
@@ -76,7 +89,7 @@ def note(row : Radbas::SQLite::Row) : Note
 end
 
 database.write do |transaction|
-  transaction.exec("UPDATE notes SET text = ? WHERE id = ?", "hi", 1) # => rows changed
+  transaction.exec("UPDATE notes SET text = ? WHERE id = ?", "hi", 1) # => rows changed, 0 for e.g. CREATE TABLE
   transaction.last_insert_id                                         # => rowid of the last INSERT
 
   transaction.query_one("SELECT text FROM notes WHERE id = ?", 1, as: String)  # raises NoRowsError if none
@@ -118,11 +131,11 @@ transaction.query_all("SELECT id FROM orders #{where} ORDER BY id LIMIT ?", args
 
 `Row#read` without an index reads the next column, so a mapper lists its reads in the order of the `SELECT`. Each row starts at the first column; a read by index or by name leaves the next column as it is, and a tuple reads as many next columns as it has types.
 
-Reads are strict about the type SQLite stores: `TEXT` read as `Int64` raises `ColumnTypeError` instead of being converted, and so does `NULL` read as a type that isn't nilable. Only floats read `INTEGER` values too, and an integer that doesn't fit the type read raises `OverflowError`. A `Row` is valid only inside its block.
+Reads are strict about the type SQLite stores: `TEXT` read as `Int64` raises `ColumnTypeError` instead of being converted, and so does `NULL` read as a type that isn't nilable. Only floats read `INTEGER` values too, and an integer that doesn't fit the type read raises `OverflowError`. A `Row` is valid only inside its block: once its query moves on to the next row or ends, reading it raises `MisuseError` instead of reading another row or freed memory.
 
 Each statement is prepared once per connection and cached by its SQL, up to 100 of them: pass values as arguments instead of writing them into the SQL. Its bindings are never cleared, which would make SQLite prepare a statement whose plan depends on a parameter again for each run, e.g. one with `LIMIT ?`. It runs to its end in the call that runs it and is reset in any case, also when a step fails, so a failed statement never stays active and holds a read snapshot or blocks `COMMIT`. A query may run another query inside its rows, even the same SQL.
 
-SQLite's errors are `Radbas::SQLite::Error`s with the SQL, the primary `code` and the `extended_code`, e.g. 2067 for `SQLITE_CONSTRAINT_UNIQUE`. `BusyError` (`SQLITE_BUSY`, `SQLITE_LOCKED`) and `ConstraintError` are subclasses to rescue.
+SQLite's errors are `Radbas::SQLite::Error`s with the SQL, the primary `code` and the `extended_code`, e.g. 2067 for `SQLITE_CONSTRAINT_UNIQUE`. `BusyError` (`SQLITE_BUSY`, `SQLITE_LOCKED`) and `ConstraintError` are subclasses to rescue. `MisuseError` (`SQLITE_MISUSE`) is a mistake in the program, not in the data: a database used after `#close`, a `#write` inside a `#read`, `#optimize` or `#close` inside a transaction, or a transaction or row used outside of its block. `ArgumentError` is a wrong argument, e.g. a number of arguments other than the parameters'.
 
 ## Transactions
 
@@ -150,7 +163,7 @@ end
 database.current # => nil, outside of a transaction
 ```
 
-A transaction commits when its block ends, also by `next`, `break` or `return`, and rolls back when it raises. A `#write` inside a `#read` raises `ArgumentError`: start the write first.
+A transaction commits when its block ends, also by `next`, `break` or `return`, and rolls back when it raises. A `#write` inside a `#read` raises `MisuseError`: start the write first. A fiber spawned inside a transaction doesn't share it: its `#read` and `#write` start transactions of their own.
 
 A connection that a failed `ROLLBACK` left inside its transaction is closed and replaced instead of handed out again. If the replacement fails to open, the old connection stays, and its next use tries again, so the pool never shrinks.
 
@@ -158,9 +171,13 @@ A connection that a failed `ROLLBACK` left inside its transaction is closed and 
 
 SQLite checkpoints the WAL into the file inside the commit that takes the WAL past 1,000 pages, which syncs the file twice. Under busy readers, the WAL rarely starts over, and then every commit checkpoints: one writer next to 8 readers got 40 writes/s.
 
-So a file database turns SQLite's checkpoints off and checkpoints on a thread of its own, every 100 ms after a commit, without waiting for anybody. Once the WAL holds 64 MiB, it restarts the WAL under the write lock. It also runs `PRAGMA optimize` at most every minute (`optimize_interval:`) after writes, so the query planner has statistics for tables filled after the start. `Database#optimize` runs it now, e.g. after a migration, but not inside a transaction. Both run it on the write connection, and only if it finds a table to analyze, with the time limit that SQLite sets for it. SQLite loads the statistics with the schema, and an analysis doesn't change the schema version once the tables of statistics exist, so an open connection would go on planning with the statistics it had: after an analysis, each reader is opened anew before it is next handed out. An analysis by another process reaches only the connections that open after it.
+So a file database turns SQLite's checkpoints off and checkpoints on a thread of the shard, one for all databases of the process, after a commit and at most every 100 ms, without waiting for anybody. It sleeps while nothing is written. Once the WAL holds 64 MiB, it restarts the WAL under the write lock. It also runs `PRAGMA optimize` at most every minute (`optimize_interval:`) after writes, so the query planner has statistics for tables filled after the start. `Database#optimize` runs it now, e.g. after a migration, but not inside a transaction. Both run it on the write connection, and only if it finds a table to analyze, with the time limit that SQLite sets for it. SQLite loads the statistics with the schema, and an analysis doesn't change the schema version once the tables of statistics exist, so an open connection would go on planning with the statistics it had: after an analysis, each reader is opened anew before it is next handed out. An analysis by another process reaches only the connections that open after it.
 
 Pass `checkpoints: false` to leave the checkpoints to SQLite.
+
+## Durability
+
+With `synchronous: :normal`, the default, a commit is written to the WAL but synced to the disk only by the next checkpoint. A crash of the program loses nothing, but a crash of the OS or a power loss may roll back the last commits, never into a corrupt file. With `synchronous: :full`, each commit syncs the WAL before it returns and survives a power loss, at the cost of a sync per write. Writes run one at a time, so they wait for each other's syncs: on a laptop's NVMe, whose sync takes 20 ms, one-row writes went from 55,000 to 80,000 a second down to 49, with one writing fiber or eight. A disk that syncs faster does better. Under `:full`, group changes into fewer writes.
 
 ## Migrations
 
@@ -201,6 +218,7 @@ shards install
 mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr
 
 crystal spec
+crystal run test/leak_check.cr # SQLite's memory, file descriptors and threads after close, Linux only
 crystal tool format --check
 bin/ameba
 crystal docs

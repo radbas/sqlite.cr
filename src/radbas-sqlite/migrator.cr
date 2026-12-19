@@ -13,7 +13,7 @@
 # database.write { |transaction| MIGRATIONS.run(transaction) }
 # ```
 #
-# Run it in a write transaction, so that a migration that fails leaves the database as it was.
+# It runs in a write transaction, so that a migration that fails leaves the database as it was.
 class Radbas::SQLite::Migrator
   getter scripts : Array(String)
 
@@ -25,27 +25,28 @@ class Radbas::SQLite::Migrator
     @scripts.size.to_i64
   end
 
-  # The version of the database of *connection*.
-  def version(connection : Connection | Transaction) : Int64
-    connection.query_one("PRAGMA user_version", as: Int64)
+  # The version of the database of *transaction*.
+  def version(transaction : Transaction) : Int64
+    transaction.query_one("PRAGMA user_version", as: Int64)
   end
 
-  # Runs the scripts that the database of *connection* lacks, then sets its version. Raises a
-  # `NewerVersionError` if a newer program migrated it.
-  def run(connection : Connection | Transaction) : Nil
-    current = version(connection)
+  # Runs the scripts that the database of *transaction*, a write, lacks, then sets its version.
+  # Raises a `NewerVersionError` if a newer program migrated it, and a `MisuseError` in a read.
+  def run(transaction : Transaction) : Nil
+    raise MisuseError.new("migrations in a read, run them in a write") unless transaction.writable?
+    current = version(transaction)
     raise newer(current) if current > latest
     return if current == latest
     @scripts.each_with_index do |script, index|
-      connection.exec_script(script) if index >= current
+      transaction.exec_script(script) if index >= current
     end
-    connection.exec "PRAGMA user_version = #{latest}"
+    transaction.exec "PRAGMA user_version = #{latest}"
   end
 
-  # Raises an `OutdatedVersionError` if the database of *connection* lacks migrations, and a
+  # Raises an `OutdatedVersionError` if the database of *transaction* lacks migrations, and a
   # `NewerVersionError` if a newer program migrated it.
-  def check(connection : Connection | Transaction) : Nil
-    current = version(connection)
+  def check(transaction : Transaction) : Nil
+    current = version(transaction)
     raise newer(current) if current > latest
     return if current == latest
     raise OutdatedVersionError.new("the database has version #{current}, older than #{latest}: migrate it", current, latest)

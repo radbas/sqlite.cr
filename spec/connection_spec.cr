@@ -37,7 +37,7 @@ describe Radbas::SQLite::Connection do
         -> { connection.exec_script("SELECT 1") },
         -> { connection.last_insert_id },
       }.each do |call|
-        error = expect_raises(Radbas::SQLite::Error, "the connection is closed") { call.call }
+        error = expect_raises(Radbas::SQLite::MisuseError, "the connection is closed") { call.call }
         error.code.should eq 21 # SQLITE_MISUSE
       end
     end
@@ -176,6 +176,21 @@ describe Radbas::SQLite::Connection do
         pairs.should eq [{"a", 3}, {"b", 3}, {"c", 3}]
         # the inner ones finalized, the outer one cached
         statements(connection).should eq({before + 1, 0})
+      end
+    end
+
+    # the query went on with a statement that close had freed
+    it "refuses to close the connection inside its rows" do
+      with_connection do |connection|
+        connection.exec "INSERT INTO notes (text) VALUES ('a'), ('b')"
+        texts = [] of String
+        connection.query("SELECT text FROM notes ORDER BY id") do |row|
+          expect_raises(Radbas::SQLite::MisuseError, "close inside a query") { connection.close }
+          texts << row.read(String)
+        end
+        texts.should eq %w[a b]
+        connection.close
+        connection.closed?.should be_true
       end
     end
 

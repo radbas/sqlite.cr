@@ -26,10 +26,10 @@ class Radbas::SQLite::Pool
     opened.each { |connection| @idle.send({connection, 0}) }
   end
 
-  # Yields an idle connection, waiting for one if there is none. Raises an `Error` once the pool is
-  # closed.
+  # Yields an idle connection, waiting for one if there is none. Raises a `MisuseError` once the
+  # pool is closed.
   def using(& : Connection -> T) : T forall T
-    idle = @idle.receive? || raise Error.new("the pool is closed", LibSQLite::MISUSE)
+    idle = @idle.receive? || raise MisuseError.new("the pool is closed")
     connection, generation = current(*idle)
     begin
       yield connection

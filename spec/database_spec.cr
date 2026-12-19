@@ -78,6 +78,19 @@ describe Radbas::SQLite::Database do
     end
   end
 
+  it "syncs each commit with synchronous: :full" do
+    with_database do |database|
+      database.write(&.scalar("PRAGMA synchronous")).should eq 1 # NORMAL
+      database.read(&.scalar("PRAGMA synchronous")).should eq 1
+    end
+    with_path do |path|
+      database = Radbas::SQLite::Database.new(path, synchronous: :full)
+      database.write(&.scalar("PRAGMA synchronous")).should eq 2 # FULL
+      database.read(&.scalar("PRAGMA synchronous")).should eq 2
+      database.close
+    end
+  end
+
   it "turns SQLite's checkpoints off unless asked for" do
     with_database do |database|
       database.read(&.scalar("PRAGMA wal_autocheckpoint")).should eq 0
@@ -91,7 +104,7 @@ describe Radbas::SQLite::Database do
   end
 
   it "refuses a pool without connections" do
-    expect_raises(ArgumentError) { Radbas::SQLite::Database.new(":memory:", 0) }
+    expect_raises(ArgumentError) { Radbas::SQLite::Database.new(":memory:", pool_size: 0) }
   end
 
   # SQLite would open a temporary database of its own for each connection.
@@ -143,7 +156,7 @@ describe Radbas::SQLite::Database do
     it "raises inside a read" do
       with_database do |database|
         database.read do
-          expect_raises(ArgumentError, "write inside a read") { database.write { } }
+          expect_raises(Radbas::SQLite::MisuseError, "write inside a read") { database.write { } }
         end
       end
     end
@@ -258,6 +271,69 @@ describe Radbas::SQLite::Database do
         end
       end
     end
+
+    it "returns no changes for a statement that changes no rows itself" do
+      with_database do |database|
+        create_table(database)
+        database.write do |transaction|
+          insert(transaction)
+          transaction.exec("CREATE TABLE tags (name TEXT)").should eq 0
+          transaction.exec("UPDATE notes SET text = 'x' WHERE id = 42").should eq 0
+          transaction.exec("DELETE FROM notes").should eq 1
+        end
+      end
+    end
+
+    # its connection is back in the pool, and maybe in use by a fiber on another thread
+    it "raises when used after its block" do
+      with_database do |database|
+        create_table(database)
+        {database.read(&.itself), database.write(&.itself)}.each do |transaction|
+          {
+            -> { transaction.exec("SELECT 1") },
+            -> { transaction.scalar("SELECT 1") },
+            -> { transaction.query("SELECT 1") { } },
+            -> { transaction.query_one("SELECT 1", as: Int64) },
+            -> { transaction.query_all("SELECT 1", &.read(Int64)) },
+            -> { transaction.exec_script("SELECT 1") },
+            -> { transaction.last_insert_id },
+          }.each do |call|
+            error = expect_raises(Radbas::SQLite::MisuseError, "the transaction ended") { call.call }
+            error.code.should eq 21 # SQLITE_MISUSE
+          end
+        end
+        count(database).should eq 0
+      end
+    end
+
+    it "raises when used from another fiber, which starts a transaction of its own instead" do
+      with_database do |database|
+        create_table(database)
+        database.write do |transaction|
+          result = Channel(Exception | Int64).new
+          spawn do
+            result.send(transaction.scalar("SELECT count(*) FROM notes").as(Int64))
+          rescue exception
+            result.send(exception)
+          end
+          result.receive.should be_a(Radbas::SQLite::MisuseError)
+          insert(transaction)
+        end
+        count(database).should eq 1
+      end
+    end
+
+    it "ends a savepoint with its block, while the transaction around it goes on" do
+      with_database do |database|
+        create_table(database)
+        database.write do |outer|
+          inner = database.write(&.itself)
+          expect_raises(Radbas::SQLite::MisuseError, "the transaction ended") { insert(inner) }
+          insert(outer)
+        end
+        count(database).should eq 1
+      end
+    end
   end
 
   describe "#read" do
@@ -294,7 +370,7 @@ describe Radbas::SQLite::Database do
 
     it "keeps the connection when the block ends with return" do
       with_path do |path|
-        database = Radbas::SQLite::Database.new(path, 1)
+        database = Radbas::SQLite::Database.new(path, pool_size: 1)
         create_table(database)
         reader = database.read(&.connection)
         count_and_return(database).should eq 0
@@ -343,7 +419,7 @@ describe Radbas::SQLite::Database do
     # already there: an open connection kept planning with the statistics it loaded first.
     it "has the read connections plan with the new statistics" do
       with_path do |path|
-        database = Radbas::SQLite::Database.new(path, 1, checkpoints: false)
+        database = Radbas::SQLite::Database.new(path, pool_size: 1, checkpoints: false)
         create_pairs(database)
         reader = database.read(&.connection)
         plan(database).should contain "SCAN pairs"
@@ -358,7 +434,7 @@ describe Radbas::SQLite::Database do
 
     it "keeps the read connections while the statistics are current" do
       with_path do |path|
-        database = Radbas::SQLite::Database.new(path, 1, checkpoints: false)
+        database = Radbas::SQLite::Database.new(path, pool_size: 1, checkpoints: false)
         create_pairs(database)
         reader = database.read(&.connection)
         database.optimize
@@ -370,7 +446,7 @@ describe Radbas::SQLite::Database do
     it "raises inside a write" do
       with_database do |database|
         database.write do
-          expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+          expect_raises(Radbas::SQLite::MisuseError, "optimize inside a transaction") { database.optimize }
         end
       end
     end
@@ -380,13 +456,13 @@ describe Radbas::SQLite::Database do
     it "raises inside a read, which stays the current transaction" do
       with_database do |database|
         database.read do |transaction|
-          expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+          expect_raises(Radbas::SQLite::MisuseError, "optimize inside a transaction") { database.optimize }
           database.current.should be transaction
         end
       end
       database = Radbas::SQLite::Database.new(":memory:")
       database.read do
-        expect_raises(ArgumentError, "optimize inside a transaction") { database.optimize }
+        expect_raises(Radbas::SQLite::MisuseError, "optimize inside a transaction") { database.optimize }
       end
       database.close
     end
@@ -395,7 +471,7 @@ describe Radbas::SQLite::Database do
   describe "statistics of the checkpoints" do
     it "has the read connections plan with the statistics that the checkpointer gathered" do
       with_path do |path|
-        database = Radbas::SQLite::Database.new(path, 1, optimize_interval: 0.seconds)
+        database = Radbas::SQLite::Database.new(path, pool_size: 1, optimize_interval: 0.seconds)
         create_pairs(database)
         plan(database).should contain "SCAN pairs"
 
@@ -436,8 +512,8 @@ describe Radbas::SQLite::Database do
           database = Radbas::SQLite::Database.new(memory ? ":memory:" : path)
           database.close
           database.close
-          {-> { database.read { } }, -> { database.write { } }}.each do |call|
-            error = expect_raises(Radbas::SQLite::Error, /closed/) { call.call }
+          {-> { database.read { } }, -> { database.write { } }, -> { database.optimize }}.each do |call|
+            error = expect_raises(Radbas::SQLite::MisuseError, "the database is closed") { call.call }
             error.code.should eq 21 # SQLITE_MISUSE
           end
         end
@@ -447,7 +523,7 @@ describe Radbas::SQLite::Database do
     it "raises inside a transaction, whose connection it would wait for" do
       with_database do |database|
         database.read do
-          expect_raises(ArgumentError, "close inside a transaction") { database.close }
+          expect_raises(Radbas::SQLite::MisuseError, "close inside a transaction") { database.close }
         end
       end
     end

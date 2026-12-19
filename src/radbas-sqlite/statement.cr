@@ -20,6 +20,9 @@ class Radbas::SQLite::Statement
   property? in_use = false
   # the column that `Row#read` without an index reads next, 0 at each row
   property column = 0
+  # counts the steps, resets and the finalization: a `Row` is valid only while it is the one it
+  # was created at
+  getter generation = 0_u64
 
   # Prepares *sql*, a single statement. *persistent* tells SQLite that it is kept for many runs.
   def initialize(db : LibSQLite::DB, @sql : String, persistent : Bool)
@@ -53,6 +56,7 @@ class Radbas::SQLite::Statement
   # Steps to the next row: `true` for a row, `false` when done. Raises the error of a failed step.
   def step : Bool
     @column = 0
+    @generation &+= 1
     code = LibSQLite.step(@handle)
     return true if code == LibSQLite::ROW
     return false if code == LibSQLite::DONE
@@ -63,11 +67,16 @@ class Radbas::SQLite::Statement
   # already, which `sqlite3_reset` returns again.
   def reset : Nil
     @column = 0
+    @generation &+= 1
     LibSQLite.reset(@handle)
   end
 
+  # Finalizes the statement; a second call does nothing.
   def close : Nil
+    return if @handle.null?
+    @generation &+= 1
     LibSQLite.finalize(@handle)
+    @handle = Pointer(Void).null.as(LibSQLite::Stmt)
   end
 
   def to_unsafe : LibSQLite::Stmt

@@ -10,46 +10,37 @@ module Radbas::SQLite
   # ones lack `PRAGMA optimize` of all tables and its time limit, see `Database#optimize`.
   MIN_SQLITE_VERSION = 3_046_000
 
-  # A value that a statement binds, for a list of arguments built at runtime, see `Connection`.
+  # A value that a statement binds, for a list of arguments built at runtime, see `Transaction`.
   alias Argument = (Bool | Int32 | Int64 | Float64 | String | Bytes | Time)?
 
-  # A connection to a SQLite database, used by one fiber at a time.
+  # :nodoc:
   #
-  # Once it is closed, its statements raise an `Error` with the code `SQLITE_MISUSE`.
+  # A connection to a SQLite database, used by one fiber at a time: it is opened without a mutex
+  # of its own. Only `Database` hands it out, inside a `Transaction`.
+  #
+  # Once it is closed, its statements raise a `MisuseError`.
   #
   # Each statement runs to its end within the call that runs it, and the statement is reset in
   # any case, also when a step fails. A statement left active would keep the connection's read
   # snapshot open and refuse `COMMIT`, as crystal-sqlite3 does after a failed write.
   #
   # Statements are prepared once and cached, by their SQL, up to *cache_size* of them: past that,
-  # the one prepared longest ago is finalized. Pass values as arguments instead of writing them
-  # into the SQL, or each value takes a place in the cache.
-  #
-  # Arguments are `Nil`, `Bool`, integers, floats, `String`, `Bytes` and `Time`, which is stored as
-  # text of `SQLite::TIME_FORMAT`. They are passed one by one, or, when a query is built at runtime,
-  # as a list in *args*, e.g. an `Array(SQLite::Argument)`:
-  #
-  # ```
-  # conditions = [] of String
-  # args = [] of Radbas::SQLite::Argument
-  # if status
-  #   conditions << "status = ?"
-  #   args << status
-  # end
-  # where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
-  # connection.query_all("SELECT id FROM orders #{where}", args: args, as: Int64)
-  # ```
+  # the one prepared longest ago is finalized.
   class Connection
     DEFAULT_CACHE_SIZE = 100
 
     @cache = {} of String => Statement
 
     # Opens the database at *path*, creating the file if missing; `:memory:` opens a database in
-    # memory of its own. Raises if the SQLite library is older than 3.46.
+    # memory of its own. Raises if the SQLite library is older than 3.46, or was built without
+    # threads (`SQLITE_THREADSAFE=0`), which leaves connections on several threads unprotected.
     def initialize(path : String, @cache_size : Int32 = DEFAULT_CACHE_SIZE)
       MEMSTATUS_OFF
       if LibSQLite.libversion_number < MIN_SQLITE_VERSION
         raise "SQLite #{String.new(LibSQLite.libversion)} is too old: radbas-sqlite needs 3.46 or later"
+      end
+      if LibSQLite.threadsafe == 0
+        raise "SQLite #{String.new(LibSQLite.libversion)} is built without threads (SQLITE_THREADSAFE=0): radbas-sqlite needs them"
       end
       flags = LibSQLite::OPEN_READWRITE | LibSQLite::OPEN_CREATE | LibSQLite::OPEN_NOMUTEX | LibSQLite::OPEN_EXRESCODE
       code = LibSQLite.open_v2(path, out @handle, flags, nil)
@@ -60,11 +51,12 @@ module Radbas::SQLite
     end
 
     # Runs *sql*, a single statement, and returns the number of rows that it inserted, updated or
-    # deleted. For another statement, e.g. `CREATE TABLE`, SQLite returns the number of the last
-    # one that did.
+    # deleted, 0 for another statement, e.g. `CREATE TABLE`.
     def exec(sql : String, *values, args : Indexable? = nil) : Int64
+      # `sqlite3_changes64` keeps the count of the last statement that changed rows
+      before = LibSQLite.total_changes64(handle)
       statement(sql, values, args) { |statement| while statement.step; end }
-      LibSQLite.changes64(handle)
+      LibSQLite.total_changes64(@handle) == before ? 0_i64 : LibSQLite.changes64(@handle)
     end
 
     # Runs every statement of *script*, without arguments, e.g. a migration read from a file.
@@ -85,12 +77,6 @@ module Radbas::SQLite
     end
 
     # The first row of the query *sql* mapped by the block. Raises `NoRowsError` if it returns none.
-    #
-    # ```
-    # connection.query_one("SELECT id, name FROM users WHERE id = ?", id) do |row|
-    #   User.new(row.read(Int64), row.read(String))
-    # end
-    # ```
     def query_one(sql : String, *values, args : Indexable? = nil, & : Row -> T) : T forall T
       statement(sql, values, args) do |statement|
         raise NoRowsError.new("no rows: #{sql}") unless statement.step
@@ -153,8 +139,14 @@ module Radbas::SQLite
 
     # Finalizes the statements and closes the connection; a second call does nothing. The last
     # connection to a database in WAL mode checkpoints the WAL into the file and deletes it.
+    #
+    # Inside a query of the connection, it raises `MisuseError`: the query would go on with a
+    # statement that is freed.
     def close : Nil
       return if closed?
+      if running = @cache.each_value.find(&.in_use?)
+        raise MisuseError.new("close inside a query of the connection, close after it: #{running.sql}")
+      end
       @cache.each_value(&.close)
       @cache.clear
       LibSQLite.close_v2(@handle)
@@ -176,7 +168,7 @@ module Radbas::SQLite
     end
 
     private def check_open : Nil
-      raise Error.new("the connection is closed", LibSQLite::MISUSE) if closed?
+      raise MisuseError.new("the connection is closed") if closed?
     end
 
     # Yields the statement of *sql* with *values*, or the list *args*, bound, and resets it

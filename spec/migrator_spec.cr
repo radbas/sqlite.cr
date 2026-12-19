@@ -59,6 +59,15 @@ describe Radbas::SQLite::Migrator do
     end
   end
 
+  it "refuses to run in a read" do
+    with_database do |database|
+      migrator = Radbas::SQLite::Migrator.new(MIGRATIONS)
+      database.read do |transaction|
+        expect_raises(Radbas::SQLite::MisuseError, "migrations in a read") { migrator.run(transaction) }
+      end
+    end
+  end
+
   describe "#check" do
     it "raises for a database that lacks migrations" do
       with_database do |database|

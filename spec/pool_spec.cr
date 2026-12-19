@@ -72,7 +72,7 @@ describe Radbas::SQLite::Pool do
     pool = Radbas::SQLite::Pool.new(1) { Radbas::SQLite::Connection.new(":memory:") }
     pool.close
     pool.close
-    expect_raises(Radbas::SQLite::Error, "the pool is closed") { pool.using { } }
+    expect_raises(Radbas::SQLite::MisuseError, "the pool is closed") { pool.using { } }
   end
 
   it "opens each connection anew after #renew, before it is next handed out" do

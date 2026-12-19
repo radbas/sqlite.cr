@@ -2,20 +2,21 @@ module Radbas::SQLite
   # The value of a column of any type, as SQLite stores it.
   alias Value = Int64 | Float64 | String | Bytes?
 
-  # The current row of a query, valid only inside the block it is yielded to.
+  # The current row of a query, valid only inside the block it is yielded to: once the query
+  # steps to the next row or ends, every method raises `MisuseError`.
   #
   # `#read` without an index reads the next column, starting at the first, so a mapper lists its
   # reads in the order of the `SELECT`. A read by index or by name reads that column and leaves the
   # next one as it is; a tuple reads as many next columns as it has types.
   #
   # ```
-  # connection.query("SELECT id, name, total FROM orders") do |row|
+  # transaction.query("SELECT id, name, total FROM orders") do |row|
   #   row.read(Int64)             # the next column, here the first
   #   row.read(String)            # the next column, here the second
   #   row.read(String, 1)         # a column by its index
   #   row.read(Float64?, "total") # a column by its name, nil for NULL
   # end
-  # connection.query_all("SELECT id, name FROM orders", as: {Int64, String}) # the columns as tuples
+  # transaction.query_all("SELECT id, name FROM orders", as: {Int64, String}) # the columns as tuples
   # ```
   #
   # Reads are strict about the type SQLite stores: a `TEXT` value read as `Int64` raises a
@@ -24,11 +25,16 @@ module Radbas::SQLite
   # read raises `OverflowError`. `Time` reads text of `SQLite::TIME_FORMAT`. A read that raises
   # doesn't move on to the next column.
   struct Row
+    @generation : UInt64
+
     # :nodoc:
     def initialize(@statement : Statement)
+      @generation = @statement.generation
     end
 
     def column_count : Int32
+      # every other method checks the row here, also through `#check_index`
+      check_current
       LibSQLite.column_count(@statement)
     end
 
@@ -156,6 +162,13 @@ module Radbas::SQLite
     private def type_error(index : Int32, type : Class) : ColumnTypeError
       stored = {"INTEGER", "FLOAT", "TEXT", "BLOB", "NULL"}[LibSQLite.column_type(@statement, index) - 1]
       ColumnTypeError.new("column #{index} (#{column_name(index)}) holds #{stored}, read as #{type}: #{@statement.sql}")
+    end
+
+    # SQLite reads another row, or freed memory, once the statement stepped on, ended or was
+    # finalized
+    private def check_current : Nil
+      return if @generation == @statement.generation
+      raise MisuseError.new("a row read outside of its block, after its query moved on: #{@statement.sql}")
     end
 
     private def check_index(index : Int32) : Int32

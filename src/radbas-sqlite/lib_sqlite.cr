@@ -35,6 +35,7 @@ module Radbas::SQLite
     fun config = sqlite3_config(op : Int32, ...) : Int32
     fun libversion = sqlite3_libversion : UInt8*
     fun libversion_number = sqlite3_libversion_number : Int32
+    fun threadsafe = sqlite3_threadsafe : Int32
 
     fun open_v2 = sqlite3_open_v2(filename : UInt8*, db : DB*, flags : Int32, vfs : UInt8*) : Int32
     fun close_v2 = sqlite3_close_v2(db : DB) : Int32
@@ -43,6 +44,7 @@ module Radbas::SQLite
     fun errstr = sqlite3_errstr(code : Int32) : UInt8*
     fun extended_errcode = sqlite3_extended_errcode(db : DB) : Int32
     fun changes64 = sqlite3_changes64(db : DB) : Int64
+    fun total_changes64 = sqlite3_total_changes64(db : DB) : Int64
     fun last_insert_rowid = sqlite3_last_insert_rowid(db : DB) : Int64
     fun get_autocommit = sqlite3_get_autocommit(db : DB) : Int32
     fun next_stmt = sqlite3_next_stmt(db : DB, stmt : Stmt) : Stmt

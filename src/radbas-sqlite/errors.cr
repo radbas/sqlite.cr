@@ -18,6 +18,7 @@ module Radbas::SQLite
       case code & 0xff
       when 5, 6 then BusyError.new(message, code, sql)
       when 19   then ConstraintError.new(message, code, sql)
+      when 21   then MisuseError.new(message, code, sql)
       else           Error.new(message, code, sql)
       end
     end
@@ -34,6 +35,15 @@ module Radbas::SQLite
 
   # SQLITE_CONSTRAINT: a write broke a constraint, e.g. a unique index or a foreign key.
   class ConstraintError < Error
+  end
+
+  # SQLITE_MISUSE: a use that the API forbids, a mistake in the program rather than in the data.
+  # E.g. a database used after `Database#close`, a `#write` inside a `#read`, or a `Transaction`
+  # or `Row` used outside of the block it was yielded to.
+  class MisuseError < Error
+    def initialize(message : String, extended_code : Int32 = LibSQLite::MISUSE, sql : String? = nil)
+      super(message, extended_code, sql)
+    end
   end
 
   # A query that must return a row returned none.

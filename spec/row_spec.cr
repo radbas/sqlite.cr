@@ -50,6 +50,33 @@ describe Radbas::SQLite::Row do
     connection.try &.close
   end
 
+  # SQLite would read the row the query moved on to, or a statement that was reset or freed
+  it "raises when read after its query moved on" do
+    connection = Radbas::SQLite::Connection.new(":memory:")
+    rows = [] of Radbas::SQLite::Row
+    connection.query("SELECT 1 UNION ALL SELECT 2") { |row| rows << row }
+    # a cached statement, reset afterwards, and a temporary one inside it, finalized afterwards
+    connection.query("SELECT 'outer'") do
+      connection.query("SELECT 'outer'") { |row| rows << row }
+      expect_raises(Radbas::SQLite::MisuseError, "a row read outside of its block") { rows.last.read(String) }
+    end
+    rows.each do |row|
+      {
+        -> { row.read(Int64) },
+        -> { row.read(Int64, 0) },
+        -> { row.value },
+        -> { row.column_count },
+        -> { row.column_name(0) },
+        -> { row.column_index("1") },
+      }.each do |call|
+        error = expect_raises(Radbas::SQLite::MisuseError, "a row read outside of its block") { call.call }
+        error.code.should eq 21 # SQLITE_MISUSE
+      end
+    end
+  ensure
+    connection.try &.close
+  end
+
   it "shares the next column with copies of the row" do
     row("SELECT 1, 2, 3") do |row|
       first = (->(copy : Radbas::SQLite::Row) { copy.read(Int64) }).call(row)

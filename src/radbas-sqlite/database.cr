@@ -33,7 +33,7 @@ end
 # thread, possibly the one the lock holder needs.
 #
 # A transaction commits when its block ends, also by `next`, `break` or `return`, and rolls back
-# when it raises.
+# when it raises. Use it only inside its block and its fiber, see `Transaction`.
 #
 # The transaction of the current fiber is remembered, so nested calls reuse its connection instead
 # of waiting for a second one: a `#read` inside a transaction joins it, and a `#write` inside a
@@ -41,7 +41,22 @@ end
 # raises, as the read's snapshot can't become a write.
 #
 # A file database checkpoints its WAL in a `Checkpointer` of its own, not in the commits.
+#
+# Close a database when it is no longer needed: its connections and the fiber of its checkpoints
+# stay until `#close`, also when nothing refers to it anymore.
 class Radbas::SQLite::Database
+  # How a file database syncs its commits to the disk, see `.new`.
+  enum Synchronous
+    # A commit is written to the WAL but synced only by the next checkpoint. A crash of the
+    # program loses nothing, but a crash of the OS or a power loss may roll back the last commits,
+    # never into a corrupt file.
+    Normal
+    # Each commit syncs the WAL before it returns, so that it survives a power loss: a sync
+    # per write, and writes run one at a time. On a laptop's NVMe, whose sync takes 20 ms, one-row
+    # writes went from 55,000 to 80,000 a second down to 49.
+    Full
+  end
+
   # one read connection per thread, and as many again for fibers that wait on something else
   # inside a read
   DEFAULT_POOL_SIZE = Fiber::ExecutionContext.default_workers_count * 2
@@ -73,14 +88,19 @@ class Radbas::SQLite::Database
   # Opens the database at *path*, creating the file and its directory if missing; `:memory:` opens
   # one in memory, on a single connection.
   #
-  # With *checkpoints*, a file database checkpoints its WAL on a thread of its own, see
+  # A file database reads through a pool of *pool_size* connections, and through memory mapped up
+  # to *mmap_size* bytes of the file, see `DEFAULT_MMAP_SIZE`. *synchronous* says how its commits
+  # are synced to the disk, see `Synchronous`.
+  #
+  # With *checkpoints*, a file database checkpoints its WAL on a thread of the shard, see
   # `Checkpointer`, which also brings the statistics up to date as `#optimize` does, at most every
   # *optimize_interval* if anything was written. Without, SQLite checkpoints in the commits.
   def initialize(
     @path : String,
-    pool_size : Int32 = DEFAULT_POOL_SIZE,
     *,
+    pool_size : Int32 = DEFAULT_POOL_SIZE,
     @mmap_size : Int64 = DEFAULT_MMAP_SIZE,
+    @synchronous : Synchronous = :normal,
     checkpoints : Bool = true,
     optimize_interval : Time::Span = Checkpointer::OPTIMIZE_INTERVAL,
   )
@@ -111,6 +131,7 @@ class Radbas::SQLite::Database
     if outer = current
       return yield outer
     end
+    check_open
     if readers = @readers
       readers.using { |connection| transaction(connection, writable: false) { |transaction| yield transaction } }
     else
@@ -122,12 +143,13 @@ class Radbas::SQLite::Database
   # block ends and rolls back when it raises.
   #
   # Inside a write of the current fiber, it runs in a savepoint of it instead, which rolls back
-  # alone when the block raises. Inside a read, it raises `ArgumentError`.
+  # alone when the block raises. Inside a read, it raises `MisuseError`.
   def write(& : Transaction -> T) : T forall T
     if outer = current
-      raise ArgumentError.new("write inside a read, start the write first") unless outer.writable?
+      raise MisuseError.new("write inside a read, start the write first") unless outer.writable?
       return savepoint(outer) { |transaction| yield transaction }
     end
+    check_open
     @write_lock.synchronize do
       transaction(@writer, writable: true) { |transaction| yield transaction }
     ensure
@@ -152,7 +174,7 @@ class Radbas::SQLite::Database
   # the `Checkpointer` runs it too, see `.new`.
   #
   # An analysis writes, so it runs on the write connection, under the write lock, in a transaction
-  # of its own: inside a transaction, it raises `ArgumentError`. SQLite limits the time it takes.
+  # of its own: inside a transaction, it raises `MisuseError`. SQLite limits the time it takes.
   #
   # SQLite loads the statistics with the schema, and an analysis doesn't change the schema version,
   # unless it creates SQLite's tables of statistics: an open connection would go on planning with
@@ -160,21 +182,26 @@ class Radbas::SQLite::Database
   # next handed out. An analysis by another process, or by another `Database` of the same file,
   # reaches only the connections that open after it.
   def optimize : Nil
-    raise ArgumentError.new("optimize inside a transaction, run it after the transaction") if current
+    raise MisuseError.new("optimize inside a transaction, run it after the transaction") if current
+    check_open
     analyze
   end
 
   # Stops the checkpoints and closes every connection, waiting for the reads under way; a second
   # call does nothing. The writer closes last, so it checkpoints the WAL into the file and deletes
-  # it. Inside a transaction, it raises `ArgumentError`: it would wait for its connection.
+  # it. Inside a transaction, it raises `MisuseError`: it would wait for its connection.
   #
-  # Afterwards, `#read` and `#write` raise an `Error` with the code `SQLITE_MISUSE`.
+  # Afterwards, `#read`, `#write` and `#optimize` raise a `MisuseError`.
   def close : Nil
-    raise ArgumentError.new("close inside a transaction, close after it") if current
+    raise MisuseError.new("close inside a transaction, close after it") if current
     return if @closed.swap(true)
     @checkpointer.try &.close
     @readers.try &.close
     @write_lock.synchronize { @writer.close }
+  end
+
+  private def check_open : Nil
+    raise MisuseError.new("the database is closed") if @closed.get
   end
 
   # A connection to the database, set up with *pragmas* after the common ones.
@@ -220,7 +247,7 @@ class Radbas::SQLite::Database
   end
 
   private def file_pragmas : String
-    pragmas = "PRAGMA synchronous=normal; PRAGMA foreign_keys=on;" \
+    pragmas = "PRAGMA synchronous=#{@synchronous.to_s.downcase}; PRAGMA foreign_keys=on;" \
               "PRAGMA busy_timeout=#{BUSY_TIMEOUT.total_milliseconds.to_i};" \
               "PRAGMA mmap_size=#{@mmap_size}; PRAGMA journal_size_limit=#{Checkpointer::RESTART_BYTES};"
     @checkpoints ? "#{pragmas} PRAGMA wal_autocheckpoint=0;" : pragmas
@@ -238,6 +265,7 @@ class Radbas::SQLite::Database
       rollback(connection, "ROLLBACK")
       raise exception
     ensure
+      transaction.finish
       transactions.delete(self)
       # in `ensure`, as a `break` or `return` in the block skips what follows it
       commit(connection, "COMMIT", "ROLLBACK") unless raised
@@ -258,6 +286,7 @@ class Radbas::SQLite::Database
       rollback(connection, "ROLLBACK TO #{name}", "RELEASE #{name}")
       raise exception
     ensure
+      transaction.finish
       transactions[self] = outer
       commit(connection, "RELEASE #{name}", "ROLLBACK TO #{name}", "RELEASE #{name}") unless raised
     end
